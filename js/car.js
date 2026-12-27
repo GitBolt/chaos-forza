@@ -1,312 +1,901 @@
 import * as THREE from 'three';
 
-// Device detection for performance optimization
 const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-const isIntegratedLaptop = !isMobile && ((navigator.hardwareConcurrency || 4) <= 8 || (navigator.deviceMemory || 4) <= 8 || window.devicePixelRatio > 1.5);
+
+// Reusable math constants
+const KMH_PER_UNIT = 4.2; // 45 u/s ≈ 189 km/h, 72 u/s boost ≈ 302 km/h
+const GEAR_THRESHOLDS = [0, 12, 22, 32, 43, 56, 76]; // 6-speed gearbox thresholds (u/s)
 
 export class Car {
-    constructor(object, model) {
+    constructor(object, modelOrNull = null) {
         this.object = object;
-        this.model = model;
 
-        // Fix car orientation - rotate the model 180 degrees to face forward
-        // this.model.rotation.y = Math.PI;
-        
-        // Make the car shiny by updating its materials
-        this.applyMaterials();
-        
-        // Physics properties
-        this.speed = 0;
-        this.direction = new THREE.Vector3(0, 0, -1); // Forward direction
-        // Values are expressed per second, so handling is consistent at any FPS.
+        // Dedicated inner chassis group for visual pitch, body roll, and landing squat
+        // so `this.object.rotation.y` stays pure yaw for camera, radar, and rockets.
+        this.chassisGroup = new THREE.Group();
+        this.object.add(this.chassisGroup);
+
+        // Wheel & visual references
+        this.frontWheelPivots = [];
+        this.wheelMeshes = [];
+        this.brakeLightMaterials = [];
+        this.isPlaceholderModel = false;
+        this.model = null;
+
+        // Attach model immediately: either passed GLTF scene or instant procedural supercar
+        if (modelOrNull) {
+            this._attachModel(modelOrNull, false);
+        } else {
+            const placeholder = this._buildProceduralCar();
+            this._attachModel(placeholder, true);
+        }
+
+        // Attach twin afterburner exhaust cones to chassisGroup (persists across swapModel)
+        this._buildAfterburners();
+
+        // Handling & speed tuning (units/sec)
         this.maxForwardSpeed = 45;
-        this.maxReverseSpeed = 11;
-        this.acceleration = 24;
-        this.deceleration = 10;
-        this.brakeForce = 30;
-        this.turnSpeed = 3.8;
-        this.minimumSteering = 0.38;
-        
-        // Car state
+        this.boostMaxSpeed = 72;
+        this.maxReverseSpeed = 14;
+        this.acceleration = 30;
+        this.boostAcceleration = 54;
+        this.deceleration = 9.5;
+        this.brakeForce = 44;
+        this.turnSpeed = 2.95;
+
+        // Arcade grip & drift physics
+        this.velocity = new THREE.Vector3();
+        this.direction = new THREE.Vector3(0, 0, -1);
+        this.right = new THREE.Vector3(1, 0, 0);
+        this.speed = 0; // Signed forward speed (u/s)
+        this.lateralSpeed = 0;
+        this.steerInput = 0; // Smoothed steer [-1, 1] (-1 = left, +1 = right)
+        this.driftAngle = 0;
+        this.isDrifting = false;
+        this.driftBlend = 0; // 0 = full grip, 1 = full drift
+
+        // Nitro boost state (0–100)
+        this.nitro = 100;
+        this.isBoosting = false;
+        this.nitroBurnRate = 25;
+        this.nitroPassiveRegen = 4.5;
+        this.nitroDriftRegen = 15;
+
+        // Gearbox & RPM (normalized 0..1)
+        this.gear = 1;
+        this.rpm = 0.12;
+        this._shiftDip = 0;
+
+        // Legacy state flags (for backwards compat)
         this.isAccelerating = false;
         this.isBraking = false;
         this.isReversing = false;
         this.isTurningLeft = false;
         this.isTurningRight = false;
-        
-        // Boundary check
-        this.boundaryRadius = 995; // Updated to match the doubled road boundary (1000 - 5)
-        this.lastValidPosition = new THREE.Vector3();
-        
-        // Bump physics properties - increased values for more noticeable effects
+
+        // Arena boundary
+        this.boundaryRadius = 995;
+
+        // Jump, bump & airtime physics
         this.verticalVelocity = 0;
         this.verticalPosition = 0;
-        this.isOnGround = true;
-        this.gravity = 16;
-        this.bumpForce = 18;
-        this.wheelbase = 2; // Distance between front and rear wheels
-        this.pitchAngle = 0;
-        this.pitchVelocity = 0;
-        this.pitchDamping = 5;
+        this.isAirborne = false;
+        this.airTime = 0;
+        this.gravity = 22;
+        this.bumpForce = 19;
         this.wasOnBump = false;
-        this.upAxis = new THREE.Vector3(0, 1, 0);
-        this.pitchMatrix = new THREE.Matrix4();
-        this.carRotationMatrix = new THREE.Matrix4();
-        this.combinedRotation = new THREE.Matrix4();
+
+        // Visual suspension & attitude state
+        this.visualPitch = 0;
+        this.visualRoll = 0;
+        this.airPitch = 0;
+        this.airPitchVelocity = 0;
+        this.suspensionY = 0;
+        this.suspensionVel = 0;
+        this._exhaustFlickerTime = 0;
+
+        // Pre-allocated scratch objects (zero per-frame GC)
+        this._updateResult = {
+            landed: false,
+            airTime: 0,
+            jumpTriggered: false,
+            driftScoreDelta: 0
+        };
+        this._telemetry = {
+            speed: 0,
+            speedKmh: 0,
+            maxSpeed: this.maxForwardSpeed,
+            rpm: 0.12,
+            gear: 1,
+            nitro: 100,
+            isBoosting: false,
+            isDrifting: false,
+            driftAngle: 0,
+            isAirborne: false,
+            position: this.object.position,
+            heading: 0
+        };
+        this._normalizedInput = {
+            throttle: 0,
+            brake: 0,
+            steer: 0,
+            boost: false,
+            drift: false
+        };
     }
-    
-    applyMaterials() {
-        if (isMobile || isIntegratedLaptop) {
-            this.applySimpleMaterials();
+
+    /**
+     * Build a sleek low-poly wedge supercar at t=0ms so the player can drive
+     * immediately without any loading screen. Oriented facing -Z.
+     */
+    _buildProceduralCar() {
+        const group = new THREE.Group();
+        group.name = 'procedural_supercar';
+
+        const paintMat = new THREE.MeshStandardMaterial({
+            color: 0xe61e32,
+            metalness: 0.78,
+            roughness: 0.22
+        });
+        const carbonMat = new THREE.MeshStandardMaterial({
+            color: 0x151922,
+            metalness: 0.35,
+            roughness: 0.6
+        });
+        const glassMat = new THREE.MeshStandardMaterial({
+            color: 0x0b1628,
+            metalness: 0.9,
+            roughness: 0.12
+        });
+        const headlightMat = new THREE.MeshBasicMaterial({
+            color: 0xdff6ff
+        });
+        const taillightMat = new THREE.MeshStandardMaterial({
+            color: 0xff1e2a,
+            emissive: 0xff1122,
+            emissiveIntensity: 1.4,
+            roughness: 0.2,
+            metalness: 0.1
+        });
+        this.brakeLightMaterials = [taillightMat];
+
+        // Lower carbon splitter / underbody
+        const splitter = new THREE.Mesh(new THREE.BoxGeometry(2.04, 0.22, 4.46), carbonMat);
+        splitter.position.set(0, 0.28, 0.02);
+        splitter.castShadow = true;
+        splitter.receiveShadow = true;
+        group.add(splitter);
+
+        // Main sculpted wedge body
+        const body = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.44, 4.22), paintMat);
+        body.position.set(0, 0.54, 0.05);
+        body.castShadow = true;
+        body.receiveShadow = true;
+        group.add(body);
+
+        // Sloped front nose wedge
+        const nose = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.28, 1.35), paintMat);
+        nose.position.set(0, 0.56, -1.52);
+        nose.rotation.x = 0.19;
+        nose.castShadow = true;
+        group.add(nose);
+
+        // Cockpit canopy
+        const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.42, 1.75), glassMat);
+        cabin.position.set(0, 0.9, 0.12);
+        cabin.castShadow = true;
+        group.add(cabin);
+
+        // Aerodynamic rear deck & louvers
+        const rearDeck = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.24, 1.15), carbonMat);
+        rearDeck.position.set(0, 0.82, 1.35);
+        rearDeck.rotation.x = -0.14;
+        group.add(rearDeck);
+
+        // Rear wing + twin struts
+        const wingBlade = new THREE.Mesh(new THREE.BoxGeometry(2.06, 0.07, 0.36), carbonMat);
+        wingBlade.position.set(0, 1.12, 1.98);
+        wingBlade.rotation.x = 0.12;
+        wingBlade.castShadow = true;
+        group.add(wingBlade);
+
+        const strutGeo = new THREE.BoxGeometry(0.08, 0.38, 0.2);
+        const leftStrut = new THREE.Mesh(strutGeo, carbonMat);
+        leftStrut.position.set(-0.62, 0.92, 1.92);
+        const rightStrut = new THREE.Mesh(strutGeo, carbonMat);
+        rightStrut.position.set(0.62, 0.92, 1.92);
+        group.add(leftStrut, rightStrut);
+
+        // Side air intakes
+        const intakeGeo = new THREE.BoxGeometry(0.14, 0.26, 1.1);
+        const leftIntake = new THREE.Mesh(intakeGeo, carbonMat);
+        leftIntake.position.set(-0.98, 0.54, 0.5);
+        const rightIntake = new THREE.Mesh(intakeGeo, carbonMat);
+        rightIntake.position.set(0.98, 0.54, 0.5);
+        group.add(leftIntake, rightIntake);
+
+        // Glowing LED headlights (front = -Z)
+        const hlGeo = new THREE.BoxGeometry(0.46, 0.11, 0.08);
+        const leftHL = new THREE.Mesh(hlGeo, headlightMat);
+        leftHL.position.set(-0.62, 0.54, -2.14);
+        const rightHL = new THREE.Mesh(hlGeo, headlightMat);
+        rightHL.position.set(0.62, 0.54, -2.14);
+        group.add(leftHL, rightHL);
+
+        // Full-width glowing LED taillight bar (rear = +Z)
+        const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.12, 0.08), taillightMat);
+        tailBar.position.set(0, 0.64, 2.18);
+        group.add(tailBar);
+
+        // Wheels (4x with front steering pivots)
+        const tireMat = new THREE.MeshStandardMaterial({
+            color: 0x161618,
+            roughness: 0.85,
+            metalness: 0.1
+        });
+        const rimMat = new THREE.MeshStandardMaterial({
+            color: 0xc8d0dc,
+            roughness: 0.25,
+            metalness: 0.85
+        });
+        const tireGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.28, 14);
+        tireGeo.rotateZ(Math.PI / 2);
+        const rimGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.3, 10);
+        rimGeo.rotateZ(Math.PI / 2);
+
+        const wheelCoords = [
+            { x: -0.96, y: 0.36, z: -1.36, isFront: true },
+            { x:  0.96, y: 0.36, z: -1.36, isFront: true },
+            { x: -0.98, y: 0.36, z:  1.34, isFront: false },
+            { x:  0.98, y: 0.36, z:  1.34, isFront: false }
+        ];
+
+        this.frontWheelPivots = [];
+        this.wheelMeshes = [];
+
+        for (let i = 0; i < wheelCoords.length; i++) {
+            const wc = wheelCoords[i];
+            const pivot = new THREE.Group();
+            pivot.position.set(wc.x, wc.y, wc.z);
+
+            const wheelSpinGroup = new THREE.Group();
+            const tire = new THREE.Mesh(tireGeo, tireMat);
+            const rim = new THREE.Mesh(rimGeo, rimMat);
+            wheelSpinGroup.add(tire, rim);
+
+            pivot.add(wheelSpinGroup);
+            group.add(pivot);
+
+            if (wc.isFront) {
+                this.frontWheelPivots.push(pivot);
+            }
+            this.wheelMeshes.push(wheelSpinGroup);
+        }
+
+        return group;
+    }
+
+    /**
+     * Build twin glowing nitro afterburner exhaust cones.
+     */
+    _buildAfterburners() {
+        this.afterburnerGroup = new THREE.Group();
+        this.afterburnerGroup.visible = false;
+
+        const outerGeo = new THREE.ConeGeometry(0.18, 1.35, 10, 1, true);
+        outerGeo.rotateX(Math.PI / 2);
+        outerGeo.translate(0, 0, 0.675);
+
+        const innerGeo = new THREE.ConeGeometry(0.1, 0.85, 8, 1, true);
+        innerGeo.rotateX(Math.PI / 2);
+        innerGeo.translate(0, 0, 0.425);
+
+        const outerMat = new THREE.MeshBasicMaterial({
+            color: 0x00d4ff,
+            transparent: true,
+            opacity: 0.78,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            side: THREE.DoubleSide
+        });
+        const innerMat = new THREE.MeshBasicMaterial({
+            color: 0xfff2b2,
+            transparent: true,
+            opacity: 0.92,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            side: THREE.DoubleSide
+        });
+
+        this._exhaustCones = [];
+        const offsets = [-0.42, 0.42];
+        for (let i = 0; i < offsets.length; i++) {
+            const nozzle = new THREE.Group();
+            nozzle.position.set(offsets[i], 0.36, 2.15);
+
+            const outer = new THREE.Mesh(outerGeo, outerMat);
+            const inner = new THREE.Mesh(innerGeo, innerMat);
+            nozzle.add(outer, inner);
+            this.afterburnerGroup.add(nozzle);
+            this._exhaustCones.push(nozzle);
+        }
+
+        this.chassisGroup.add(this.afterburnerGroup);
+    }
+
+    _attachModel(model, isPlaceholder) {
+        this.model = model;
+        this.isPlaceholderModel = isPlaceholder;
+
+        if (!isPlaceholder) {
+            this._enhanceImportedModel(model);
+        }
+
+        this.chassisGroup.add(model);
+    }
+
+    _enhanceImportedModel(model) {
+        this.frontWheelPivots = [];
+        this.wheelMeshes = [];
+        this.brakeLightMaterials = [];
+
+        model.traverse((child) => {
+            if (!child.isMesh) return;
+
+            const nameLower = (child.name || '').toLowerCase();
+            if (/wheel|tire|rim/.test(nameLower)) {
+                this.wheelMeshes.push(child);
+            }
+
+            if (child.material) {
+                const orig = child.material;
+                if (isMobile) {
+                    child.material = new THREE.MeshStandardMaterial({
+                        map: orig.map || null,
+                        color: orig.color ? orig.color.clone() : new THREE.Color(0x888888),
+                        metalness: orig.metalness !== undefined ? Math.min(orig.metalness, 0.7) : 0.6,
+                        roughness: orig.roughness !== undefined ? Math.max(orig.roughness, 0.28) : 0.35,
+                        emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
+                        emissiveIntensity: orig.emissiveIntensity || 0
+                    });
+                } else {
+                    child.material = new THREE.MeshPhysicalMaterial({
+                        map: orig.map || null,
+                        normalMap: orig.normalMap || null,
+                        roughnessMap: orig.roughnessMap || null,
+                        metalnessMap: orig.metalnessMap || null,
+                        color: orig.color ? orig.color.clone() : new THREE.Color(0x888888),
+                        metalness: orig.metalness !== undefined ? orig.metalness : 0.8,
+                        roughness: orig.roughness !== undefined ? orig.roughness : 0.22,
+                        clearcoat: 0.55,
+                        clearcoatRoughness: 0.12,
+                        envMapIntensity: 1.0,
+                        emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
+                        emissiveIntensity: orig.emissiveIntensity || 0
+                    });
+                }
+
+                if (/tail|brake|rear_light/.test(nameLower)) {
+                    this.brakeLightMaterials.push(child.material);
+                }
+            }
+        });
+    }
+
+    /**
+     * Seamlessly hot-swap the loaded GLB scene without losing position,
+     * velocity, drift, nitro, or airtime state.
+     */
+    swapModel(gltfScene) {
+        if (!gltfScene) return;
+
+        if (this.model) {
+            this.chassisGroup.remove(this.model);
+            if (this.isPlaceholderModel) {
+                this._disposeGroup(this.model);
+            }
+        }
+
+        gltfScene.position.set(0, 0, 0);
+        gltfScene.rotation.set(0, 0, 0);
+        this._attachModel(gltfScene, false);
+    }
+
+    _disposeGroup(group) {
+        const geometries = new Set();
+        const materials = new Set();
+        group.traverse((child) => {
+            if (child.isMesh) {
+                if (child.geometry) geometries.add(child.geometry);
+                if (child.material) {
+                    if (Array.isArray(child.material)) {
+                        for (let i = 0; i < child.material.length; i++) materials.add(child.material[i]);
+                    } else {
+                        materials.add(child.material);
+                    }
+                }
+            }
+        });
+        geometries.forEach((g) => g.dispose());
+        materials.forEach((m) => m.dispose());
+    }
+
+    /**
+     * Add or subtract nitro, clamped to [0, 100].
+     */
+    addNitro(amount) {
+        if (!Number.isFinite(amount)) return;
+        this.nitro = Math.max(0, Math.min(100, this.nitro + amount));
+    }
+
+    /**
+     * Apply an instantaneous velocity impulse (world space Vector3).
+     */
+    applyImpulse(vec3) {
+        if (!vec3) return;
+        if (Number.isFinite(vec3.x)) this.velocity.x += vec3.x;
+        if (Number.isFinite(vec3.z)) this.velocity.z += vec3.z;
+        if (Number.isFinite(vec3.y) && vec3.y !== 0) {
+            this.verticalVelocity += vec3.y;
+            if (this.verticalVelocity > 0.5) {
+                this.isAirborne = true;
+            }
+        }
+    }
+
+    /**
+     * Support both the new `input.state` contract and legacy `input.keys`.
+     */
+    _readInput(inputState) {
+        const out = this._normalizedInput;
+        if (!inputState) {
+            out.throttle = 0;
+            out.brake = 0;
+            out.steer = 0;
+            out.boost = false;
+            out.drift = false;
+            return out;
+        }
+
+        if (typeof inputState.throttle === 'number') {
+            out.throttle = inputState.throttle;
+            out.brake = inputState.brake || 0;
+            out.steer = inputState.steer || 0;
+            out.boost = Boolean(inputState.boost);
+            out.drift = Boolean(inputState.drift);
         } else {
-            this.applyShinyMaterials();
+            // Backwards compatibility with raw `input.keys`
+            out.throttle = (inputState['w'] || inputState['arrowup']) ? 1 : 0;
+            out.brake = (inputState['s'] || inputState['arrowdown']) ? 1 : 0;
+            const left = (inputState['a'] || inputState['arrowleft']) ? 1 : 0;
+            const right = (inputState['d'] || inputState['arrowright']) ? 1 : 0;
+            out.steer = right - left;
+            out.boost = Boolean(inputState['shift']);
+            out.drift = Boolean(inputState['f'] || inputState['c']);
         }
+        return out;
     }
-    
-    applySimpleMaterials() {
-        console.log("Applying optimized car materials for this device");
-        
-        // Apply simple materials to the car for better performance
-        this.model.traverse((child) => {
-            if (child.isMesh) {
-                // Create a copy of the original material to preserve textures
-                const originalMaterial = child.material;
-                
-                // Create a simpler material with lower quality settings
-                const simpleMaterial = new THREE.MeshStandardMaterial({
-                    map: originalMaterial.map,
-                    color: originalMaterial.color || new THREE.Color(0x888888),
-                    metalness: 0.6,
-                    roughness: 0.4,
-                    // No environment maps or complex properties for performance
-                });
-                
-                // Apply the new material
-                child.material = simpleMaterial;
+
+    /**
+     * Main simulation step. Returns `{ landed, airTime, jumpTriggered, driftScoreDelta }`.
+     */
+    update(rawDelta, inputState, road) {
+        const delta = Math.min(Math.max(rawDelta || 0, 0), 0.05);
+        const inp = this._readInput(inputState);
+
+        const result = this._updateResult;
+        result.landed = false;
+        result.airTime = 0;
+        result.jumpTriggered = false;
+        result.driftScoreDelta = 0;
+
+        if (delta <= 0) return result;
+
+        // Legacy flags
+        this.isAccelerating = inp.throttle > 0.05;
+        this.isBraking = inp.brake > 0.05 && this.speed > 0.5;
+        this.isReversing = inp.brake > 0.05 && this.speed <= 0.5;
+        this.isTurningLeft = inp.steer < -0.05;
+        this.isTurningRight = inp.steer > 0.05;
+
+        // 1. Update heading basis vectors
+        const heading = this.object.rotation.y;
+        const sinH = Math.sin(heading);
+        const cosH = Math.cos(heading);
+        this.direction.set(-sinH, 0, -cosH);
+        this.right.set(cosH, 0, -sinH);
+
+        // Decompose current horizontal velocity into car-local forward & lateral components
+        let forwardSpeed = this.velocity.x * this.direction.x + this.velocity.z * this.direction.z;
+        let lateralSpeed = this.velocity.x * this.right.x + this.velocity.z * this.right.z;
+
+        // 2. Nitro boost logic
+        const wantsBoost = inp.boost && (inp.throttle > 0.05 || forwardSpeed > 8);
+        if (wantsBoost && (this.isBoosting ? this.nitro > 0 : this.nitro >= 4)) {
+            this.isBoosting = true;
+            this.addNitro(-this.nitroBurnRate * delta);
+            if (this.nitro <= 0.01) {
+                this.isBoosting = false;
             }
-        });
-    }
-    
-    applyShinyMaterials() {
-        // Apply shiny materials to the car
-        this.model.traverse((child) => {
-            if (child.isMesh) {
-                // Create a copy of the original material to preserve textures
-                const originalMaterial = child.material;
-                
-                // Create a new physical material
-                const shinyMaterial = new THREE.MeshPhysicalMaterial({
-                    map: originalMaterial.map,
-                    color: originalMaterial.color || new THREE.Color(0x888888),
-                    metalness: 0.8,           // High metalness for car paint
-                    roughness: 0.2,           // Low roughness for shiny look
-                    clearcoat: 0.5,           // Add clearcoat for car paint effect
-                    clearcoatRoughness: 0.1,  // Smooth clearcoat
-                    envMapIntensity: 1.0      // Reflection intensity
-                });
-                
-                // Apply the new material
-                child.material = shinyMaterial;
-            }
-        });
-    }
-    
-    update(delta, keys, road) {
-        // Reset state
-        this.isAccelerating = false;
-        this.isBraking = false;
-        this.isReversing = false;
-        this.isTurningLeft = false;
-        this.isTurningRight = false;
-        
-        // Handle input
-        if (keys['w']) {
-            this.isAccelerating = true;
+        } else {
+            this.isBoosting = false;
+            this.addNitro(this.nitroPassiveRegen * delta);
         }
-        
-        if (keys['s']) {
-            // If we're moving forward, brake
-            if (this.speed > 0) {
-                this.isBraking = true;
+
+        const effectiveMaxSpeed = this.isBoosting ? this.boostMaxSpeed : this.maxForwardSpeed;
+
+        // 3. Smooth steering ramp (left = -1 -> +yaw, right = +1 -> -yaw)
+        const targetSteer = Math.max(-1, Math.min(1, inp.steer));
+        const steerRate = Math.abs(targetSteer) > Math.abs(this.steerInput) ? 10.5 : 13.0;
+        this.steerInput += (targetSteer - this.steerInput) * Math.min(1, steerRate * delta);
+        if (Math.abs(this.steerInput) < 0.002 && targetSteer === 0) {
+            this.steerInput = 0;
+        }
+
+        // 4. Longitudinal acceleration / braking / coasting
+        const accelInput = this.isBoosting ? Math.max(inp.throttle, 1.0) : inp.throttle;
+        const onGround = !this.isAirborne;
+
+        if (onGround) {
+            if (accelInput > 0.05) {
+                const accelRate = this.isBoosting ? this.boostAcceleration : this.acceleration;
+                // Extra low-end punch for snappy Forza launch feel
+                const lowEndBoost = forwardSpeed < 16 ? 1.28 : 1.0;
+                if (forwardSpeed < effectiveMaxSpeed) {
+                    forwardSpeed = Math.min(
+                        effectiveMaxSpeed,
+                        forwardSpeed + accelRate * lowEndBoost * accelInput * delta
+                    );
+                } else {
+                    // Gently bleed excess speed down after boost ends
+                    forwardSpeed -= 14 * delta;
+                }
+            }
+
+            if (inp.brake > 0.05) {
+                if (forwardSpeed > 0.5) {
+                    // If steering hard at speed, tapping brake initiates drift instead of dead-stopping
+                    const brakeScale = (Math.abs(this.steerInput) > 0.35 && forwardSpeed > 15) ? 0.55 : 1.0;
+                    forwardSpeed = Math.max(0, forwardSpeed - this.brakeForce * brakeScale * inp.brake * delta);
+                } else {
+                    forwardSpeed = Math.max(-this.maxReverseSpeed, forwardSpeed - this.acceleration * 0.85 * inp.brake * delta);
+                }
+            }
+
+            // Natural aerodynamic & rolling drag when coasting
+            if (accelInput <= 0.05 && inp.brake <= 0.05) {
+                if (forwardSpeed > 0) {
+                    forwardSpeed = Math.max(0, forwardSpeed - this.deceleration * delta);
+                } else if (forwardSpeed < 0) {
+                    forwardSpeed = Math.min(0, forwardSpeed + this.deceleration * delta);
+                }
+            } else if (forwardSpeed > effectiveMaxSpeed) {
+                forwardSpeed = Math.max(effectiveMaxSpeed, forwardSpeed - 12 * delta);
+            }
+        } else {
+            // Very light air drag while airborne
+            forwardSpeed *= Math.exp(-0.25 * delta);
+        }
+
+        // 5. Drift state & lateral grip physics
+        const brakeDriftTrigger = inp.brake > 0.1 && Math.abs(this.steerInput) > 0.3 && forwardSpeed > 14;
+        const handbrakeDrift = inp.drift && forwardSpeed > 10 && (Math.abs(this.steerInput) > 0.15 || Math.abs(lateralSpeed) > 3.5);
+        const wantsDrift = onGround && (handbrakeDrift || brakeDriftTrigger);
+
+        // Smoothly blend drift factor so entering & exiting drifts feel silky
+        const targetDriftBlend = wantsDrift ? 1.0 : 0.0;
+        const blendRate = wantsDrift ? 7.5 : 4.5;
+        this.driftBlend += (targetDriftBlend - this.driftBlend) * Math.min(1, blendRate * delta);
+
+        // Steering yaw rate (speed-sensitive, boosted slightly during drift)
+        const absSpeed = Math.abs(forwardSpeed);
+        if (absSpeed > 0.25) {
+            const speedNorm = Math.min(absSpeed / this.maxForwardSpeed, 1.35);
+            const lowSpeedScale = Math.min(1, absSpeed / 5.5);
+            const highSpeedCalm = 1.0 - Math.min(speedNorm, 1.0) * 0.34;
+            const airControl = onGround ? 1.0 : 0.32;
+            const driftTurnBoost = 1.0 + this.driftBlend * 0.38;
+            const reverseSign = forwardSpeed >= 0 ? 1 : -1;
+
+            const yawDelta = -this.steerInput * this.turnSpeed * lowSpeedScale * highSpeedCalm * driftTurnBoost * airControl * reverseSign * delta;
+            this.object.rotation.y += yawDelta;
+
+            // Kick the tail out smoothly when initiating a drift
+            if (this.driftBlend > 0.15 && onGround) {
+                const kickStrength = 10.5 * this.driftBlend * Math.min(1, forwardSpeed / 26);
+                lateralSpeed += -this.steerInput * kickStrength * delta;
+            }
+        }
+
+        // Recompute basis after yaw update
+        const newHeading = this.object.rotation.y;
+        const newSin = Math.sin(newHeading);
+        const newCos = Math.cos(newHeading);
+        this.direction.set(-newSin, 0, -newCos);
+        this.right.set(newCos, 0, -newSin);
+
+        // Lateral grip damping + counter-steer stability assist
+        if (onGround) {
+            const lateralGrip = 11.5 * (1 - this.driftBlend) + 2.4 * this.driftBlend;
+            lateralSpeed *= Math.exp(-lateralGrip * delta);
+
+            // Clamp maximum slip angle so the car feels heroic and never spins out uncontrollably
+            const maxLateral = Math.max(4, Math.abs(forwardSpeed) * (0.28 + this.driftBlend * 0.52));
+            if (lateralSpeed > maxLateral) lateralSpeed = maxLateral;
+            else if (lateralSpeed < -maxLateral) lateralSpeed = -maxLateral;
+
+            // Gentle drift speed scrub only at very steep slip angles
+            const slipRatio = Math.abs(lateralSpeed) / Math.max(absSpeed, 1);
+            if (slipRatio > 0.35 && !this.isBoosting) {
+                forwardSpeed *= Math.exp(-0.55 * slipRatio * delta);
+            }
+        } else {
+            lateralSpeed *= Math.exp(-0.4 * delta);
+        }
+
+        // Reconstruct world-space velocity
+        this.velocity.x = this.direction.x * forwardSpeed + this.right.x * lateralSpeed;
+        this.velocity.z = this.direction.z * forwardSpeed + this.right.z * lateralSpeed;
+        this.speed = forwardSpeed;
+        this.lateralSpeed = lateralSpeed;
+
+        // Compute drift angle & drift scoring
+        this.driftAngle = absSpeed > 3
+            ? Math.atan2(lateralSpeed, Math.max(absSpeed, 1))
+            : 0;
+        const activeDrift = onGround && forwardSpeed > 11 && (
+            (this.driftBlend > 0.25 && Math.abs(this.driftAngle) > 0.12) ||
+            Math.abs(this.driftAngle) > 0.22
+        );
+        this.isDrifting = activeDrift;
+
+        if (activeDrift) {
+            const intensity = Math.min(Math.abs(this.driftAngle) / 0.45, 1.4);
+            result.driftScoreDelta = forwardSpeed * intensity * delta * 2.2;
+            this.addNitro(this.nitroDriftRegen * intensity * delta);
+        }
+
+        // 6. Integrate XZ position & smooth circular arena wall slide
+        this.object.position.x += this.velocity.x * delta;
+        this.object.position.z += this.velocity.z * delta;
+
+        const maxR = (road && road.boundaryRadius) ? (road.boundaryRadius - 5) : this.boundaryRadius;
+        const distSq = this.object.position.x * this.object.position.x + this.object.position.z * this.object.position.z;
+        if (distSq > maxR * maxR) {
+            const dist = Math.sqrt(distSq) || 1;
+            const nx = this.object.position.x / dist;
+            const nz = this.object.position.z / dist;
+            this.object.position.x = nx * maxR;
+            this.object.position.z = nz * maxR;
+
+            // Project velocity onto tangent & add slight inward bounce so wall slides feel smooth
+            const outwardDot = this.velocity.x * nx + this.velocity.z * nz;
+            if (outwardDot > 0) {
+                this.velocity.x -= nx * outwardDot * 1.25;
+                this.velocity.z -= nz * outwardDot * 1.25;
+                this.velocity.x *= 0.82;
+                this.velocity.z *= 0.82;
+                this.speed = this.velocity.x * this.direction.x + this.velocity.z * this.direction.z;
+            }
+        }
+
+        // 7. Road bumps, boost pads & airtime physics
+        this._updateJumpAndAirtime(delta, road, result);
+
+        // 8. Gearbox & RPM simulation
+        this._updateGearboxAndRpm(delta, accelInput);
+
+        // 9. Visual suspension, body roll, pitch, wheels, brake lights & afterburners
+        this._updateVisuals(delta, accelInput, inp.brake);
+
+        return result;
+    }
+
+    _updateJumpAndAirtime(delta, road, result) {
+        const bump = road && typeof road.getBumpAtPosition === 'function'
+            ? road.getBumpAtPosition(this.object.position)
+            : null;
+
+        if (bump && !this.wasOnBump && this.verticalPosition <= 0.12) {
+            const speedRatio = Math.min(Math.abs(this.speed) / this.maxForwardSpeed, 1.35);
+            const padStrength = Math.max(bump.height || 0.85, 0.75);
+            this.verticalVelocity = padStrength * this.bumpForce * (0.65 + speedRatio * 0.72);
+            this.airPitchVelocity = Math.min(2.6, padStrength * 1.55) * (this.speed >= 0 ? 1 : -1);
+            this.isAirborne = true;
+            result.jumpTriggered = true;
+
+            if (bump.isBoostPad) {
+                this.addNitro(18);
+                // Give a punchy forward surge on boost pads
+                const surge = 12;
+                this.velocity.x += this.direction.x * surge;
+                this.velocity.z += this.direction.z * surge;
+                this.speed += surge;
             } else {
-                // Otherwise reverse
-                this.isReversing = true;
+                // Keep 96% speed so jumps feel exhilarating
+                this.velocity.x *= 0.96;
+                this.velocity.z *= 0.96;
+                this.speed *= 0.96;
             }
-        }
-        
-        if (keys['a']) {
-            this.isTurningLeft = true;
-        }
-        
-        if (keys['d']) {
-            this.isTurningRight = true;
-        }
-        
-        // Apply physics
-        this.applyPhysics(delta);
-        
-        // Update movement
-        this.updateMovement(delta);
-
-        // Test jump pads at the new position so they respond on entry even at
-        // higher speeds.
-        if (road) {
-            this.applyBumpPhysics(delta, road);
-        }
-        
-        // Store last valid position if within boundary
-        if (this.isWithinBoundary(this.object.position)) {
-            this.lastValidPosition.copy(this.object.position);
-        } else {
-            // Reset to last valid position if out of bounds
-            this.object.position.copy(this.lastValidPosition);
-        }
-    }
-    
-    applyPhysics(delta) {
-        // Acceleration
-        if (this.isAccelerating) {
-            this.speed = Math.min(this.speed + this.acceleration * delta, this.maxForwardSpeed);
-        }
-        
-        // Braking
-        if (this.isBraking) {
-            this.speed = Math.max(this.speed - this.brakeForce * delta, 0);
-        }
-        
-        // Reversing
-        if (this.isReversing) {
-            this.speed = Math.max(this.speed - this.acceleration * delta, -this.maxReverseSpeed);
-        }
-        
-        // Natural deceleration when no input
-        if (!this.isAccelerating && !this.isReversing) {
-            if (this.speed > 0) {
-                this.speed = Math.max(this.speed - this.deceleration * delta, 0);
-            } else if (this.speed < 0) {
-                this.speed = Math.min(this.speed + this.deceleration * delta, 0);
-            }
-        }
-    }
-    
-    updateMovement(delta) {
-        // Only turn if we're moving
-        if (this.speed !== 0) {
-            // Calculate turn amount based on speed
-            const speedFactor = Math.abs(this.speed) / this.maxForwardSpeed;
-            // Steering remains responsive at low speed but softens slightly at
-            // maximum speed to keep the car controllable.
-            const steeringFactor = this.minimumSteering + (1 - speedFactor) * 0.35;
-            const actualTurn = this.turnSpeed * steeringFactor * delta;
-            
-            // Apply turning - note the reverse direction when going backwards
-            if (this.isTurningLeft) {
-                this.object.rotation.y += actualTurn * (this.speed > 0 ? 1 : -1);
-            }
-            
-            if (this.isTurningRight) {
-                this.object.rotation.y -= actualTurn * (this.speed > 0 ? 1 : -1);
-            }
-        }
-        
-        // Update direction vector based on car's rotation
-        this.direction.set(0, 0, -1);
-        this.direction.applyAxisAngle(this.upAxis, this.object.rotation.y);
-        
-        // Store current position before moving
-        this.lastValidPosition.copy(this.object.position);
-        
-        // Move car in the direction it's facing
-        if (this.speed !== 0) {
-            this.object.position.x += this.direction.x * this.speed * delta;
-            this.object.position.z += this.direction.z * this.speed * delta;
-            
-            // Check if car is within boundary
-            if (!this.isWithinBoundary(this.object.position)) {
-                // If outside boundary, revert to last valid position
-                this.object.position.copy(this.lastValidPosition);
-                // Reduce speed to prevent getting stuck at the boundary
-                this.speed *= 0.5;
-            }
-        }
-    }
-    
-    // Check if position is within the circular boundary
-    isWithinBoundary(position) {
-        // Calculate distance from center (0,0,0) to the position (x,z plane only)
-        const distance = Math.sqrt(position.x * position.x + position.z * position.z);
-        // Return true if within boundary, false otherwise
-        return distance < this.boundaryRadius;
-    }
-    
-    // Add a new method for bump physics
-    applyBumpPhysics(delta, road) {
-        // Check if we're on a bump
-        const bump = road.getBumpAtPosition(this.object.position);
-
-        if (bump && !this.wasOnBump && this.verticalPosition <= 0.05) {
-            const speedRatio = Math.min(Math.abs(this.speed) / this.maxForwardSpeed, 1);
-            const padStrength = Math.max(bump.height, 0.75);
-            this.verticalVelocity = padStrength * this.bumpForce * (0.65 + speedRatio * 0.75);
-            this.pitchVelocity += padStrength * 1.8 * (this.speed >= 0 ? 1 : -1);
-            this.speed *= 0.88;
         }
         this.wasOnBump = Boolean(bump);
-        
-        // Apply gravity
+
+        const wasAirborne = this.isAirborne;
+
         if (this.verticalPosition > 0 || this.verticalVelocity > 0) {
             this.verticalVelocity -= this.gravity * delta;
         }
-        
-        // Update vertical position
+
         this.verticalPosition += this.verticalVelocity * delta;
-        
-        // Ground check
-        if (this.verticalPosition < 0) {
+
+        if (this.verticalPosition <= 0) {
+            const impactSpeed = -this.verticalVelocity;
             this.verticalPosition = 0;
-            
-            // Apply suspension when hitting the ground
-            if (this.verticalVelocity < 0) {
-                // Bounce with damping
-                this.verticalVelocity = -this.verticalVelocity * 0.22;
-                
-                // If velocity is very small, stop bouncing
-                if (Math.abs(this.verticalVelocity) < 0.35) {
-                    this.verticalVelocity = 0;
+            this.verticalVelocity = 0;
+
+            if (wasAirborne) {
+                this.isAirborne = false;
+                if (this.airTime > 0.18) {
+                    result.landed = true;
+                    result.airTime = this.airTime;
+                }
+                // Trigger spring-damped landing squat
+                this.suspensionVel -= Math.min(4.8, impactSpeed * 0.24);
+                this.airTime = 0;
+            }
+        } else {
+            this.isAirborne = this.verticalPosition > 0.08;
+            if (this.isAirborne) {
+                this.airTime += delta;
+            }
+        }
+
+        this.object.position.y = this.verticalPosition;
+
+        // Air pitch integration
+        if (this.isAirborne) {
+            this.airPitch += this.airPitchVelocity * delta;
+            this.airPitchVelocity *= Math.exp(-3.2 * delta);
+            // Nose gently tilts with vertical velocity
+            const targetAirPitch = Math.max(-0.28, Math.min(0.32, this.verticalVelocity * 0.018));
+            this.airPitch += (targetAirPitch - this.airPitch) * Math.min(1, 2.2 * delta);
+        } else {
+            this.airPitch *= Math.exp(-10 * delta);
+            this.airPitchVelocity = 0;
+        }
+    }
+
+    _updateGearboxAndRpm(delta, accelInput) {
+        const absSpeed = Math.abs(this.speed);
+
+        let newGear;
+        if (this.speed < -0.5) {
+            newGear = 'R';
+        } else {
+            newGear = 1;
+            for (let g = 1; g < GEAR_THRESHOLDS.length - 1; g++) {
+                if (absSpeed >= GEAR_THRESHOLDS[g]) {
+                    newGear = g + 1;
                 }
             }
         }
-        
-        // Update pitch angle
-        this.pitchAngle += this.pitchVelocity * delta;
-        
-        const pitchDamping = Math.exp(-this.pitchDamping * delta);
-        this.pitchVelocity *= pitchDamping;
-        this.pitchAngle *= Math.exp(-2.5 * delta);
-        
-        // Apply vertical position to the entire car object
-        this.object.position.y = this.verticalPosition;
-        
-        // Only apply pitch rotation when the car is in the air
-        if (this.verticalPosition > 0) {
-            // Create a matrix to combine pitch with the car's current orientation
-            // This is the most reliable way to apply pitch while preserving the car's yaw
-            
-            // Create a rotation matrix for the pitch
-            this.pitchMatrix.makeRotationX(this.pitchAngle);
-            
-            // Get the car's current rotation matrix (preserves yaw)
-            this.carRotationMatrix.makeRotationY(this.object.rotation.y);
-            
-            // Combine the rotations
-            this.combinedRotation.multiplyMatrices(this.carRotationMatrix, this.pitchMatrix);
-            
-            // Apply the combined rotation to the model
-            this.model.rotation.setFromRotationMatrix(this.combinedRotation);
-        } else {
-            // When on ground, reset to normal orientation (only yaw)
-            this.model.rotation.set(0,0,0);
+
+        // Brief realistic RPM dip on upshift
+        if (typeof newGear === 'number' && typeof this.gear === 'number' && newGear > this.gear) {
+            this._shiftDip = 0.22;
         }
-        
+        this.gear = newGear;
+        this._shiftDip = Math.max(0, this._shiftDip - delta * 1.4);
+
+        let targetRpm;
+        if (newGear === 'R') {
+            targetRpm = 0.18 + Math.min(1, absSpeed / this.maxReverseSpeed) * 0.72;
+        } else {
+            const gIdx = newGear - 1;
+            const low = GEAR_THRESHOLDS[gIdx];
+            const high = GEAR_THRESHOLDS[gIdx + 1];
+            const gearProgress = Math.max(0, Math.min(1, (absSpeed - low) / Math.max(1, high - low)));
+            // Idle at 0.12, climb across gear band from ~0.32 to 0.94
+            const baseFloor = newGear === 1 ? 0.12 : 0.34;
+            targetRpm = baseFloor + gearProgress * (0.94 - baseFloor);
+            if (accelInput > 0.1) targetRpm += 0.04;
+            if (this.isBoosting) targetRpm = Math.min(1.0, targetRpm + 0.12);
+            if (this.isDrifting) targetRpm = Math.min(0.98, targetRpm + 0.08);
+            targetRpm = Math.max(0.12, targetRpm - this._shiftDip);
+        }
+
+        this.rpm += (targetRpm - this.rpm) * Math.min(1, 12 * delta);
+    }
+
+    _updateVisuals(delta, accelInput, brakeInput) {
+        // Spring-damper landing squat on Y
+        const springK = 85;
+        const damping = 12;
+        this.suspensionVel += (-springK * this.suspensionY - damping * this.suspensionVel) * delta;
+        this.suspensionY += this.suspensionVel * delta;
+        this.suspensionY = Math.max(-0.28, Math.min(0.18, this.suspensionY));
+
+        // Acceleration squat & braking nose-dive (X rotation: +X lifts nose, -X dips nose)
+        let targetPitch = 0;
+        if (!this.isAirborne) {
+            if (this.isBoosting) {
+                targetPitch = 0.055;
+            } else if (accelInput > 0.05 && this.speed >= 0) {
+                targetPitch = 0.032 * accelInput;
+            } else if (brakeInput > 0.05 && this.speed > 1) {
+                targetPitch = -0.052 * brakeInput;
+            }
+        }
+        this.visualPitch += (targetPitch - this.visualPitch) * Math.min(1, 9 * delta);
+
+        // Body roll leaning outward during turns & drifts (Z rotation)
+        const speedRollFactor = Math.min(1, Math.abs(this.speed) / 28);
+        const driftRollBonus = this.driftAngle * 0.16;
+        const targetRoll = (!this.isAirborne)
+            ? Math.max(-0.14, Math.min(0.14, -this.steerInput * 0.075 * speedRollFactor + driftRollBonus))
+            : 0;
+        this.visualRoll += (targetRoll - this.visualRoll) * Math.min(1, 9 * delta);
+
+        // Apply chassis transforms
+        this.chassisGroup.position.y = this.suspensionY;
+        this.chassisGroup.rotation.x = this.visualPitch + this.airPitch;
+        this.chassisGroup.rotation.z = this.visualRoll;
+
+        // Subtle visual yaw slip offset when drifting so the car visibly kicks sideways
+        const targetVisualSlip = this.isAirborne ? 0 : Math.max(-0.22, Math.min(0.22, -this.driftAngle * 0.25));
+        this.chassisGroup.rotation.y += (targetVisualSlip - this.chassisGroup.rotation.y) * Math.min(1, 10 * delta);
+
+        // Front wheel steering angle & wheel spin
+        const wheelSteerAngle = -this.steerInput * 0.42;
+        for (let i = 0; i < this.frontWheelPivots.length; i++) {
+            this.frontWheelPivots[i].rotation.y = wheelSteerAngle;
+        }
+        const wheelSpinDelta = -(this.speed / 0.36) * delta;
+        for (let i = 0; i < this.wheelMeshes.length; i++) {
+            this.wheelMeshes[i].rotation.x += wheelSpinDelta;
+        }
+
+        // Brake light intensity boost when braking
+        const targetBrakeEmissive = (brakeInput > 0.05 && this.speed > 0.5) ? 3.2 : 1.3;
+        for (let i = 0; i < this.brakeLightMaterials.length; i++) {
+            const mat = this.brakeLightMaterials[i];
+            if (mat && mat.emissiveIntensity !== undefined) {
+                mat.emissiveIntensity = targetBrakeEmissive;
+            }
+        }
+
+        // Afterburner exhaust flames
+        if (this.afterburnerGroup) {
+            if (this.isBoosting) {
+                this.afterburnerGroup.visible = true;
+                this._exhaustFlickerTime += delta * 48;
+                const flicker = 0.85 + Math.sin(this._exhaustFlickerTime) * 0.18 + Math.cos(this._exhaustFlickerTime * 1.7) * 0.1;
+                for (let i = 0; i < this._exhaustCones.length; i++) {
+                    this._exhaustCones[i].scale.set(1, 1, flicker * 1.25);
+                }
+            } else {
+                this.afterburnerGroup.visible = false;
+            }
+        }
+    }
+
+    /**
+     * Live telemetry snapshot (reuses pre-allocated object, zero GC).
+     */
+    getTelemetry() {
+        const t = this._telemetry;
+        t.speed = this.speed;
+        t.speedKmh = Math.round(Math.abs(this.speed) * KMH_PER_UNIT);
+        t.maxSpeed = this.boostMaxSpeed;
+        t.rpm = this.rpm;
+        t.gear = this.gear;
+        t.nitro = this.nitro;
+        t.isBoosting = this.isBoosting;
+        t.isDrifting = this.isDrifting;
+        t.driftAngle = this.driftAngle;
+        t.isAirborne = this.isAirborne;
+        t.position = this.object.position;
+        t.heading = this.object.rotation.y;
+        return t;
     }
 }

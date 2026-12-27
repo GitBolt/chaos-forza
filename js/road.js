@@ -1,853 +1,837 @@
 import * as THREE from 'three';
 
+const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+const isLowEndMobile = isMobile && (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
+
+const PADS_PER_SEGMENT = 4; // 2 jump pads + 2 boost pads per pooled highway segment
+
 export class Road {
     constructor(scene) {
         this.scene = scene;
         this.segments = [];
         this.roadLength = 100;
-        this.roadWidth = 20;
+        this.roadWidth = 22;
         this.totalSegments = 5;
-        
-        // Add circular boundary properties
-        this.boundaryRadius = 1000; // Doubled from 500 to 1000
-        this.boundaryHeight = 25; // Increased height for better visibility
-        
-        // Optimization properties
-        this.visibleSectionAngle = Math.PI; // Increased to 180 degrees for better visibility
-        this.boundaryWall = null; // Will store the continuous boundary wall
-        this.boundaryEdge = null; // Will store the edge of the boundary
-        this.pillarInstances = null; // For instanced meshes
-        this.boundaryLights = []; // For boundary lights
-        this.visibleDistance = 1200; // Increased visible distance
-        
-        // Rough terrain properties
+
+        // Circular arena boundary properties
+        this.boundaryRadius = 1000;
+        this.boundaryHeight = 25;
+        this.visibleDistance = 1200;
+
+        this.boundaryWall = null;
+        this.boundaryEdge = null;
+        this.pillarInstances = null;
+        this.boundaryLights = [];
+
+        // Arena-wide jump pads & boost pads (zero debug spheres)
         this.terrainBumps = [];
-        this.terrainBumpMeshes = [];
-        this.showBumpDebug = true;
-        
-        // Create materials
-        this.createMaterials();
-        
-        // Create initial road segments
-        this.createRoadSegments();
-        
-        // Create circular boundary and ground
-        this.createCircularBoundary();
-        
-        // Create rough terrain across the boundary
-        this.createBoundaryRoughTerrain();
-        
-        // Enable backface culling for all materials
-        this.enableBackfaceCulling();
+
+        // Reusable scratch objects to guarantee ZERO per-frame allocations
+        this._bumpNormal = new THREE.Vector3(0, 1, 0);
+        this._bumpResult = { height: 0, normal: this._bumpNormal, isBoostPad: false };
+        this._padDummy = new THREE.Object3D();
+
+        this._createProceduralTextures();
+        this._createMaterials();
+        this._createSharedGeometries();
+        this._createRoadSegments();
+        this._createCircularBoundary();
+        this._createArenaPads();
     }
-    
-    createMaterials() {
-        // Device detection for performance optimization
-        const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-        const isLowEndMobile = isMobile && (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
-        
-        // Create texture loader
-        const textureLoader = new THREE.TextureLoader();
-        
-        // Load asphalt textures - use a more asphalt-like texture
-        this.diffuseMap = textureLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/terrain/grasslight-big.jpg');
+
+    // Crisp procedural canvas asphalt diffuse, normal, and roughness maps (zero network requests)
+    _createProceduralTextures() {
+        const size = isLowEndMobile ? 256 : 512;
+        const heightSize = 256;
+
+        // Deterministic fast hash for grain
+        const heightField = new Float32Array(heightSize * heightSize);
+        let seed = 1337;
+        const rand = () => {
+            seed = (seed * 16807) % 2147483647;
+            return (seed - 1) / 2147483646;
+        };
+
+        for (let i = 0; i < heightField.length; i++) {
+            heightField[i] = rand();
+        }
+
+        // 1. Asphalt Diffuse Canvas
+        const diffCanvas = document.createElement('canvas');
+        diffCanvas.width = size;
+        diffCanvas.height = size;
+        const dctx = diffCanvas.getContext('2d');
+
+        dctx.fillStyle = '#26282e';
+        dctx.fillRect(0, 0, size, size);
+
+        // Subtle darker tire-wear tracks along the lane
+        const trackGrad = dctx.createLinearGradient(0, 0, size, 0);
+        trackGrad.addColorStop(0.0, 'rgba(12,14,18,0.18)');
+        trackGrad.addColorStop(0.22, 'rgba(8,10,14,0.32)');
+        trackGrad.addColorStop(0.35, 'rgba(40,44,52,0.08)');
+        trackGrad.addColorStop(0.5, 'rgba(30,34,40,0.12)');
+        trackGrad.addColorStop(0.65, 'rgba(40,44,52,0.08)');
+        trackGrad.addColorStop(0.78, 'rgba(8,10,14,0.32)');
+        trackGrad.addColorStop(1.0, 'rgba(12,14,18,0.18)');
+        dctx.fillStyle = trackGrad;
+        dctx.fillRect(0, 0, size, size);
+
+        // Asphalt aggregate speckle
+        const imgData = dctx.getImageData(0, 0, size, size);
+        const data = imgData.data;
+        const scale = heightSize / size;
+        for (let y = 0; y < size; y++) {
+            const hy = Math.floor(y * scale) % heightSize;
+            for (let x = 0; x < size; x++) {
+                const hx = Math.floor(x * scale) % heightSize;
+                const n = heightField[hy * heightSize + hx];
+                const fine = rand();
+                const delta = (n * 0.6 + fine * 0.4 - 0.5) * 34;
+                const idx = (y * size + x) * 4;
+                data[idx] = Math.max(0, Math.min(255, data[idx] + delta));
+                data[idx + 1] = Math.max(0, Math.min(255, data[idx + 1] + delta));
+                data[idx + 2] = Math.max(0, Math.min(255, data[idx + 2] + delta + 1));
+            }
+        }
+        dctx.putImageData(imgData, 0, 0);
+
+        // Subtle tar seams
+        dctx.strokeStyle = 'rgba(14, 15, 19, 0.35)';
+        dctx.lineWidth = 2;
+        for (let s = 0; s < 3; s++) {
+            dctx.beginPath();
+            const y0 = Math.floor((s + 0.5) * (size / 3));
+            dctx.moveTo(0, y0);
+            dctx.bezierCurveTo(size * 0.33, y0 + (s - 1) * 8, size * 0.66, y0 - (s - 1) * 6, size, y0);
+            dctx.stroke();
+        }
+
+        this.diffuseMap = new THREE.CanvasTexture(diffCanvas);
         this.diffuseMap.wrapS = THREE.RepeatWrapping;
         this.diffuseMap.wrapT = THREE.RepeatWrapping;
         this.diffuseMap.repeat.set(2, 10);
-        
-        // Apply moderate texture optimizations for mobile
-        if (isMobile) {
-            // Reduce texture quality for mobile but keep it decent
-            this.diffuseMap.generateMipmaps = true;
-            this.diffuseMap.minFilter = THREE.LinearMipmapLinearFilter;
-            this.diffuseMap.magFilter = THREE.LinearFilter;
-            this.diffuseMap.anisotropy = isLowEndMobile ? 1 : 2;
+        if ('colorSpace' in this.diffuseMap && THREE.SRGBColorSpace) {
+            this.diffuseMap.colorSpace = THREE.SRGBColorSpace;
         }
-        
-        // Load normal map for asphalt - use a more subtle normal map
-        this.normalMap = textureLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/brick_bump.jpg');
+        this.diffuseMap.anisotropy = isLowEndMobile ? 1 : (isMobile ? 4 : 8);
+
+        // Arena ground asphalt variant (tiled grid/tarmac feel)
+        const groundCanvas = document.createElement('canvas');
+        groundCanvas.width = size;
+        groundCanvas.height = size;
+        const gctx = groundCanvas.getContext('2d');
+        gctx.drawImage(diffCanvas, 0, 0);
+        // Subtle expansion joint grid for crisp speed perception across the arena
+        gctx.strokeStyle = 'rgba(70, 82, 100, 0.16)';
+        gctx.lineWidth = 2;
+        gctx.strokeRect(1, 1, size - 2, size - 2);
+        gctx.beginPath();
+        gctx.moveTo(size * 0.5, 0);
+        gctx.lineTo(size * 0.5, size);
+        gctx.moveTo(0, size * 0.5);
+        gctx.lineTo(size, size * 0.5);
+        gctx.stroke();
+
+        this.groundDiffuseMap = new THREE.CanvasTexture(groundCanvas);
+        this.groundDiffuseMap.wrapS = THREE.RepeatWrapping;
+        this.groundDiffuseMap.wrapT = THREE.RepeatWrapping;
+        this.groundDiffuseMap.repeat.set(64, 64);
+        if ('colorSpace' in this.groundDiffuseMap && THREE.SRGBColorSpace) {
+            this.groundDiffuseMap.colorSpace = THREE.SRGBColorSpace;
+        }
+        this.groundDiffuseMap.anisotropy = isLowEndMobile ? 1 : (isMobile ? 4 : 8);
+
+        // 2. Procedural Normal Map from heightField
+        const normCanvas = document.createElement('canvas');
+        normCanvas.width = heightSize;
+        normCanvas.height = heightSize;
+        const nctx = normCanvas.getContext('2d');
+        const nImg = nctx.createImageData(heightSize, heightSize);
+        const nd = nImg.data;
+        const strength = 2.0;
+
+        for (let y = 0; y < heightSize; y++) {
+            const ym = (y - 1 + heightSize) % heightSize;
+            const yp = (y + 1) % heightSize;
+            for (let x = 0; x < heightSize; x++) {
+                const xm = (x - 1 + heightSize) % heightSize;
+                const xp = (x + 1) % heightSize;
+
+                const dx = (heightField[y * heightSize + xp] - heightField[y * heightSize + xm]) * strength;
+                const dy = (heightField[yp * heightSize + x] - heightField[ym * heightSize + x]) * strength;
+                const dz = 1.0;
+                const invLen = 1.0 / Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+                const idx = (y * heightSize + x) * 4;
+                nd[idx] = Math.floor((-dx * invLen * 0.5 + 0.5) * 255);
+                nd[idx + 1] = Math.floor((-dy * invLen * 0.5 + 0.5) * 255);
+                nd[idx + 2] = Math.floor((dz * invLen * 0.5 + 0.5) * 255);
+                nd[idx + 3] = 255;
+            }
+        }
+        nctx.putImageData(nImg, 0, 0);
+
+        this.normalMap = new THREE.CanvasTexture(normCanvas);
         this.normalMap.wrapS = THREE.RepeatWrapping;
         this.normalMap.wrapT = THREE.RepeatWrapping;
-        this.normalMap.repeat.set(8, 30);
-        
-        // Load roughness map - use a more detailed roughness map for asphalt
-        this.roughnessMap = textureLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/terrain/grasslight-big.jpg');
+        this.normalMap.repeat.set(8, 32);
+        this.normalMap.anisotropy = isLowEndMobile ? 1 : 4;
+
+        // 3. Procedural Roughness Map
+        const roughCanvas = document.createElement('canvas');
+        roughCanvas.width = heightSize;
+        roughCanvas.height = heightSize;
+        const rctx = roughCanvas.getContext('2d');
+        const rImg = rctx.createImageData(heightSize, heightSize);
+        const rd = rImg.data;
+
+        for (let y = 0; y < heightSize; y++) {
+            const u = y / heightSize;
+            for (let x = 0; x < heightSize; x++) {
+                const v = x / heightSize;
+                // Slightly smoother along wheel tracks for realistic specular sheen
+                const trackFactor = Math.exp(-Math.pow((v - 0.25) * 7, 2)) + Math.exp(-Math.pow((v - 0.75) * 7, 2));
+                const grain = heightField[y * heightSize + x];
+                const roughVal = Math.max(85, Math.min(245, Math.floor((0.72 + grain * 0.2 - trackFactor * 0.16 + Math.sin(u * Math.PI * 2) * 0.02) * 255)));
+                const idx = (y * heightSize + x) * 4;
+                rd[idx] = roughVal;
+                rd[idx + 1] = roughVal;
+                rd[idx + 2] = roughVal;
+                rd[idx + 3] = 255;
+            }
+        }
+        rctx.putImageData(rImg, 0, 0);
+
+        this.roughnessMap = new THREE.CanvasTexture(roughCanvas);
         this.roughnessMap.wrapS = THREE.RepeatWrapping;
         this.roughnessMap.wrapT = THREE.RepeatWrapping;
-        this.roughnessMap.repeat.set(8, 30);
-        
-        if (isMobile) {
-            // Moderate texture optimization for mobile
-            this.normalMap.generateMipmaps = true;
-            this.normalMap.minFilter = THREE.LinearMipmapLinearFilter;
-            this.normalMap.magFilter = THREE.LinearFilter;
-            this.normalMap.anisotropy = isLowEndMobile ? 1 : 2;
-            
-            this.roughnessMap.generateMipmaps = true;
-            this.roughnessMap.minFilter = THREE.LinearMipmapLinearFilter;
-            this.roughnessMap.magFilter = THREE.LinearFilter;
-            this.roughnessMap.anisotropy = isLowEndMobile ? 1 : 2;
-        }
-        
-        // Create road material based on device capability
-        if (isLowEndMobile) {
-            // Simplified material for low-end mobile but still with normal map
-            this.roadMaterial = new THREE.MeshStandardMaterial({ 
-                map: this.diffuseMap,
-                color: 0x222222,           // Darker color for asphalt
-                normalMap: this.normalMap,
-                normalScale: new THREE.Vector2(0.2, 0.2), // Moderate normal map intensity
-                roughness: 0.6,            // Medium roughness
-                metalness: 0.1,            // Low metalness for less calculations
-            });
-        } else if (isMobile) {
-            // Better quality material for mobile
-            this.roadMaterial = new THREE.MeshStandardMaterial({ 
-                map: this.diffuseMap,
-                color: 0x222222,           // Darker color for asphalt
-                normalMap: this.normalMap,
-                normalScale: new THREE.Vector2(0.2, 0.2), // Moderate normal map intensity
-                roughnessMap: this.roughnessMap,
-                roughness: 0.5,            // Medium roughness
-                metalness: 0.2,            // Slight metalness for reflections
-                envMapIntensity: 0.4,      // Reduced reflection intensity for mobile
-            });
-        } else {
-            // Full quality material for desktop
-            this.roadMaterial = new THREE.MeshPhysicalMaterial({ 
-                map: this.diffuseMap,
-                color: 0x222222,           // Darker color for asphalt
-                normalMap: this.normalMap,
-                normalScale: new THREE.Vector2(0.3, 0.3), // Reduced normal map intensity
-                roughnessMap: this.roughnessMap,
-                roughness: 0.5,            // Medium roughness for balanced reflections
-                metalness: 0.2,            // Slight metalness for reflections
-                envMapIntensity: 0.8,      // Increased reflection intensity
-                clearcoat: 0.2,            // Slight clearcoat for reflective surface
-                clearcoatRoughness: 0.4,   // Medium clearcoat roughness for realistic look
-                reflectivity: 0.5,         // Medium reflectivity
-            });
-        }
-        
-        // Load ground texture
-        const groundTexture = textureLoader.load('https://threejs.org/examples/textures/terrain/grasslight-big.jpg');
-        groundTexture.wrapS = THREE.RepeatWrapping;
-        groundTexture.wrapT = THREE.RepeatWrapping;
-        
-        // Increase repeat to avoid stretching and blurriness at a distance
-        groundTexture.repeat.set(6, 6);
-        
-        // Apply moderate texture optimizations for mobile
-        if (isMobile) {
-            // Reduce texture quality for mobile but keep it decent
-            groundTexture.generateMipmaps = true;
-            groundTexture.minFilter = THREE.LinearMipmapLinearFilter;
-            groundTexture.magFilter = THREE.LinearFilter;
-            groundTexture.anisotropy = isLowEndMobile ? 1 : 4;
-        } else {
-            // Improve texture quality at different distances for desktop
-            groundTexture.minFilter = THREE.LinearMipmapLinearFilter;
-            groundTexture.magFilter = THREE.LinearFilter;
-            // Add anisotropic filtering to improve texture quality at oblique angles
-            groundTexture.anisotropy = 16;
-        }
-        
-        // Load normal map for the road surface - use brick bump instead of water
-        const roadNormalMap = textureLoader.load('https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/textures/brick_bump.jpg');
-        roadNormalMap.wrapS = THREE.RepeatWrapping;
-        roadNormalMap.wrapT = THREE.RepeatWrapping;
-        roadNormalMap.repeat.set(10, 10);
-        
-        // Load roughness map for the road surface
-        const roadRoughnessMap = textureLoader.load('https://threejs.org/examples/textures/terrain/grasslight-big.jpg');
-        roadRoughnessMap.wrapS = THREE.RepeatWrapping;
-        roadRoughnessMap.wrapT = THREE.RepeatWrapping;
-        roadRoughnessMap.repeat.set(6, 6);
-        
-        // Create road surface material with asphalt texture - simplified for mobile
-        if (isLowEndMobile) {
-            this.roadSurfaceMaterial = new THREE.MeshStandardMaterial({ 
-                map: groundTexture,
-                color: 0x333333,  // Slightly lighter color for asphalt
-                roughness: 0.9,   // High roughness for asphalt
-                metalness: 0.1    // Very low metalness
-            });
-        } else {
-            this.roadSurfaceMaterial = new THREE.MeshStandardMaterial({ 
-                map: groundTexture,
-                normalMap: roadNormalMap,
-                normalScale: new THREE.Vector2(0.1, 0.1), // Reduced normal map intensity
-                roughnessMap: roadRoughnessMap,
-                color: 0x333333,  // Slightly lighter color for asphalt
-                roughness: 0.9,   // High roughness for asphalt
-                metalness: 0.1    // Very low metalness for less reflections
-            });
-        }
-        
-        // Create road marking material - simplified for mobile
-        if (isLowEndMobile) {
-            this.markingMaterial = new THREE.MeshStandardMaterial({ 
-                color: 0xffffff,
-                roughness: 0.3,
-                metalness: 0.0,
-            });
-        } else {
-            this.markingMaterial = new THREE.MeshStandardMaterial({ 
-                color: 0xffffff,
-                roughness: 0.3,
-                metalness: 0.0,
-                emissive: 0x333333
-            });
-        }
+        this.roughnessMap.repeat.set(4, 16);
+
+        // 4. Glowing Chevron Texture for Jump-Pads & Boost-Pads
+        this.jumpPadTexture = this._createPadChevronTexture('#00e5ff', '#004b6b', '#a8f9ff');
+        this.boostPadTexture = this._createPadChevronTexture('#ff9900', '#5c2200', '#fff0a6');
     }
-    
-    createRoadSegments() {
-        // Create road
+
+    _createPadChevronTexture(primary, bg, highlight) {
+        const c = document.createElement('canvas');
+        c.width = 256;
+        c.height = 256;
+        const ctx = c.getContext('2d');
+
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 256, 256);
+
+        // Glowing border rails
+        ctx.fillStyle = primary;
+        ctx.fillRect(0, 0, 18, 256);
+        ctx.fillRect(238, 0, 18, 256);
+
+        // Three bold forward chevrons
+        ctx.strokeStyle = highlight;
+        ctx.lineWidth = 22;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (let i = 0; i < 3; i++) {
+            const y = 72 + i * 72;
+            ctx.beginPath();
+            ctx.moveTo(46, y + 36);
+            ctx.lineTo(128, y - 16);
+            ctx.lineTo(210, y + 36);
+            ctx.stroke();
+        }
+
+        const tex = new THREE.CanvasTexture(c);
+        if ('colorSpace' in tex && THREE.SRGBColorSpace) {
+            tex.colorSpace = THREE.SRGBColorSpace;
+        }
+        tex.anisotropy = isLowEndMobile ? 1 : 4;
+        return tex;
+    }
+
+    _createMaterials() {
+        this.roadMaterial = new THREE.MeshStandardMaterial({
+            map: this.diffuseMap,
+            normalMap: this.normalMap,
+            normalScale: new THREE.Vector2(0.35, 0.35),
+            roughnessMap: isLowEndMobile ? null : this.roughnessMap,
+            roughness: 0.72,
+            metalness: 0.14,
+            envMapIntensity: isLowEndMobile ? 0.45 : 0.9,
+            side: THREE.FrontSide
+        });
+
+        this.roadSurfaceMaterial = new THREE.MeshStandardMaterial({
+            map: this.groundDiffuseMap,
+            normalMap: isLowEndMobile ? null : this.normalMap,
+            normalScale: new THREE.Vector2(0.18, 0.18),
+            color: 0x3b3f47,
+            roughness: 0.85,
+            metalness: 0.08,
+            envMapIntensity: isLowEndMobile ? 0.3 : 0.6,
+            side: THREE.FrontSide
+        });
+
+        this.markingMaterial = new THREE.MeshStandardMaterial({
+            color: 0xf4f7ff,
+            emissive: 0x3a4a66,
+            emissiveIntensity: 0.45,
+            roughness: 0.35,
+            metalness: 0.05,
+            side: THREE.FrontSide
+        });
+
+        this.edgeLineMaterial = new THREE.MeshStandardMaterial({
+            color: 0x00d4ff,
+            emissive: 0x0099ff,
+            emissiveIntensity: 0.65,
+            roughness: 0.3,
+            metalness: 0.2,
+            side: THREE.FrontSide
+        });
+
+        this.jumpPadMaterial = new THREE.MeshStandardMaterial({
+            map: this.jumpPadTexture,
+            emissiveMap: this.jumpPadTexture,
+            emissive: 0x00e5ff,
+            emissiveIntensity: 1.35,
+            roughness: 0.25,
+            metalness: 0.4,
+            side: THREE.FrontSide
+        });
+
+        this.boostPadMaterial = new THREE.MeshStandardMaterial({
+            map: this.boostPadTexture,
+            emissiveMap: this.boostPadTexture,
+            emissive: 0xff8800,
+            emissiveIntensity: 1.45,
+            roughness: 0.25,
+            metalness: 0.4,
+            side: THREE.FrontSide
+        });
+    }
+
+    _createSharedGeometries() {
+        // Shared pooled geometries — created ONCE, never recreated on segment recycle
+        this.sharedRoadGeo = new THREE.PlaneGeometry(this.roadWidth, this.roadLength, 1, 1);
+        this.sharedCenterLineGeo = new THREE.PlaneGeometry(0.4, this.roadLength, 1, 1);
+        this.sharedEdgeLineGeo = new THREE.PlaneGeometry(0.32, this.roadLength, 1, 1);
+        this.sharedDashGeo = new THREE.PlaneGeometry(0.28, 5, 1, 1);
+
+        // Sleek chamfered jump-pad ramp (low wedge profile)
+        const rampShape = new THREE.Shape();
+        rampShape.moveTo(-1, 0);
+        rampShape.lineTo(1, 0);
+        rampShape.lineTo(0.85, 0.45);
+        rampShape.lineTo(-0.85, 0.45);
+        rampShape.closePath();
+
+        this.jumpPadGeo = new THREE.BoxGeometry(1, 0.38, 1);
+        this.boostPadGeo = new THREE.BoxGeometry(1, 0.09, 1);
+    }
+
+    _createRoadSegments() {
         for (let i = 0; i < this.totalSegments; i++) {
-            this.createSegment(-i * this.roadLength);
+            this._createSegment(-i * this.roadLength);
         }
     }
-    
-    createSegment(zPosition) {
+
+    _createSegment(zPosition) {
         const segment = {
             meshes: [],
             position: new THREE.Vector3(0, 0, zPosition),
             wasRecycled: false,
-            bumpMap: [], // Array to store bump positions and heights
-            debugMeshes: [] // Array to store debug visualization meshes
+            bumpMap: [],
+            jumpPadMesh: null,
+            boostPadMesh: null
         };
-        
-        // Road with bumps
-        const roadGeometry = new THREE.PlaneGeometry(this.roadWidth, this.roadLength, 20, 20);
-        
-        // Add random bumps to the road
-        this.addRoughTerrain(roadGeometry, segment.bumpMap);
-        
-        const road = new THREE.Mesh(roadGeometry, this.roadMaterial);
+
+        // Main highway asphalt deck (shared geometry, zero per-segment alloc)
+        const road = new THREE.Mesh(this.sharedRoadGeo, this.roadMaterial);
         road.rotation.x = -Math.PI / 2;
-        road.position.z = zPosition;
+        road.position.set(0, 0.02, zPosition);
         road.receiveShadow = true;
         this.scene.add(road);
         segment.meshes.push(road);
-        
-        if (this.showBumpDebug) {
-            this.addBumpVisualization(segment, zPosition);
-        }
-        
-        // Add road markings - center line
-        const markingGeometry = new THREE.PlaneGeometry(0.5, this.roadLength);
-        const marking = new THREE.Mesh(markingGeometry, this.markingMaterial);
-        marking.rotation.x = -Math.PI / 2;
-        marking.position.y = 0.01; // Slightly above road
-        marking.position.z = zPosition;
-        this.scene.add(marking);
-        segment.meshes.push(marking);
-        
-        // Add dashed lines on sides
+
+        // Glowing cyan highway shoulder lines
+        const leftEdge = new THREE.Mesh(this.sharedEdgeLineGeo, this.edgeLineMaterial);
+        leftEdge.rotation.x = -Math.PI / 2;
+        leftEdge.position.set(-this.roadWidth * 0.5 + 0.5, 0.035, zPosition);
+        this.scene.add(leftEdge);
+        segment.meshes.push(leftEdge);
+
+        const rightEdge = new THREE.Mesh(this.sharedEdgeLineGeo, this.edgeLineMaterial);
+        rightEdge.rotation.x = -Math.PI / 2;
+        rightEdge.position.set(this.roadWidth * 0.5 - 0.5, 0.035, zPosition);
+        this.scene.add(rightEdge);
+        segment.meshes.push(rightEdge);
+
+        // Center line
+        const centerLine = new THREE.Mesh(this.sharedCenterLineGeo, this.markingMaterial);
+        centerLine.rotation.x = -Math.PI / 2;
+        centerLine.position.set(0, 0.035, zPosition);
+        this.scene.add(centerLine);
+        segment.meshes.push(centerLine);
+
+        // Pooled instanced dashed lane dividers
         const dashLength = 5;
         const dashGap = 5;
         const dashesPerSide = Math.floor(this.roadLength / (dashLength + dashGap));
-        const dashOffset = (this.roadLength - (dashesPerSide * (dashLength + dashGap) - dashGap)) / 2;
-        
-        // All dashes use identical geometry/material, so render them in one draw
-        // call. Their transforms remain local to the segment when it is recycled.
-        const dashGeometry = new THREE.PlaneGeometry(0.3, dashLength);
+        const dashOffset = (this.roadLength - (dashesPerSide * (dashLength + dashGap) - dashGap)) * 0.5;
+
         const dashInstances = new THREE.InstancedMesh(
-            dashGeometry,
+            this.sharedDashGeo,
             this.markingMaterial,
             dashesPerSide * 2
         );
-        const dashTransform = new THREE.Object3D();
-        dashTransform.rotation.x = -Math.PI / 2;
+        const dummy = this._padDummy;
+        dummy.scale.set(1, 1, 1);
+        dummy.rotation.set(-Math.PI / 2, 0, 0);
 
         for (let i = 0; i < dashesPerSide; i++) {
-            const localDashZ = -dashOffset - i * (dashLength + dashGap) - dashLength / 2;
+            const localDashZ = -this.roadLength * 0.5 + dashOffset + i * (dashLength + dashGap) + dashLength * 0.5;
 
-            dashTransform.position.set(-this.roadWidth / 4, 0.01, localDashZ);
-            dashTransform.updateMatrix();
-            dashInstances.setMatrixAt(i * 2, dashTransform.matrix);
+            dummy.position.set(-this.roadWidth * 0.25, 0.035, localDashZ);
+            dummy.updateMatrix();
+            dashInstances.setMatrixAt(i * 2, dummy.matrix);
 
-            dashTransform.position.x = this.roadWidth / 4;
-            dashTransform.updateMatrix();
-            dashInstances.setMatrixAt(i * 2 + 1, dashTransform.matrix);
+            dummy.position.x = this.roadWidth * 0.25;
+            dummy.updateMatrix();
+            dashInstances.setMatrixAt(i * 2 + 1, dummy.matrix);
         }
-
         dashInstances.position.z = zPosition;
         dashInstances.instanceMatrix.needsUpdate = true;
         this.scene.add(dashInstances);
         segment.meshes.push(dashInstances);
-        
-        // Add road surfaces on sides
-        const roadSurfaceGeometryLeft = new THREE.PlaneGeometry(50, this.roadLength, 1, 4);
-        // Adjust UVs for better texture mapping
-        const leftUVs = roadSurfaceGeometryLeft.attributes.uv.array;
-        for (let i = 0; i < leftUVs.length; i += 2) {
-            // Scale UVs to repeat texture properly
-            leftUVs[i] = leftUVs[i] * 2;
-            leftUVs[i + 1] = leftUVs[i + 1] * 4;
+
+        // Pre-allocated pooled InstancedMeshes for segment jump-pads & boost-pads
+        const halfPads = PADS_PER_SEGMENT / 2;
+        const jumpPadMesh = new THREE.InstancedMesh(this.jumpPadGeo, this.jumpPadMaterial, halfPads);
+        jumpPadMesh.position.z = zPosition;
+        jumpPadMesh.castShadow = false;
+        jumpPadMesh.receiveShadow = false;
+        this.scene.add(jumpPadMesh);
+        segment.meshes.push(jumpPadMesh);
+        segment.jumpPadMesh = jumpPadMesh;
+
+        const boostPadMesh = new THREE.InstancedMesh(this.boostPadGeo, this.boostPadMaterial, halfPads);
+        boostPadMesh.position.z = zPosition;
+        boostPadMesh.castShadow = false;
+        boostPadMesh.receiveShadow = false;
+        this.scene.add(boostPadMesh);
+        segment.meshes.push(boostPadMesh);
+        segment.boostPadMesh = boostPadMesh;
+
+        // Pre-allocate bumpMap entries so recycling mutates in-place (zero GC)
+        for (let i = 0; i < PADS_PER_SEGMENT; i++) {
+            segment.bumpMap.push({
+                x: 0,
+                z: 0,
+                radius: 3.0,
+                height: 1.0,
+                isBoostPad: i >= halfPads
+            });
         }
-        roadSurfaceGeometryLeft.attributes.uv.needsUpdate = true;
-        
-        const roadSurfaceLeft = new THREE.Mesh(roadSurfaceGeometryLeft, this.roadSurfaceMaterial);
-        roadSurfaceLeft.rotation.x = -Math.PI / 2;
-        roadSurfaceLeft.position.x = -this.roadWidth/2 - 25;
-        roadSurfaceLeft.position.z = zPosition;
-        roadSurfaceLeft.receiveShadow = true;
-        this.scene.add(roadSurfaceLeft);
-        segment.meshes.push(roadSurfaceLeft);
-        
-        const roadSurfaceGeometryRight = new THREE.PlaneGeometry(50, this.roadLength, 1, 4);
-        // Adjust UVs for better texture mapping
-        const rightUVs = roadSurfaceGeometryRight.attributes.uv.array;
-        for (let i = 0; i < rightUVs.length; i += 2) {
-            // Scale UVs to repeat texture properly
-            rightUVs[i] = rightUVs[i] * 2;
-            rightUVs[i + 1] = rightUVs[i + 1] * 4;
-        }
-        roadSurfaceGeometryRight.attributes.uv.needsUpdate = true;
-        
-        const roadSurfaceRight = new THREE.Mesh(roadSurfaceGeometryRight, this.roadSurfaceMaterial);
-        roadSurfaceRight.rotation.x = -Math.PI / 2;
-        roadSurfaceRight.position.x = this.roadWidth/2 + 25;
-        roadSurfaceRight.position.z = zPosition;
-        roadSurfaceRight.receiveShadow = true;
-        this.scene.add(roadSurfaceRight);
-        segment.meshes.push(roadSurfaceRight);
-        
+
+        this._populateSegmentPads(segment);
+
         this.segments.push(segment);
         return segment;
     }
-    
-    enableBackfaceCulling() {
-        // Enable backface culling for all materials to improve performance
-        this.roadMaterial.side = THREE.FrontSide;
-        this.roadSurfaceMaterial.side = THREE.FrontSide;
-        this.markingMaterial.side = THREE.FrontSide;
-    }
-    
-    createCircularBoundary() {
-        // Create a large circular ground plane with more segments for better texture mapping
-        const groundGeometry = new THREE.CircleGeometry(this.boundaryRadius, 128);
-        
-        // Adjust UV mapping for better texture distribution
-        const uvs = groundGeometry.attributes.uv.array;
-        for (let i = 0; i < uvs.length; i += 2) {
-            // Scale UVs from [0,1] to [-4,4] for better texture distribution
-            uvs[i] = (uvs[i] - 0.5) * 8;
-            uvs[i + 1] = (uvs[i + 1] - 0.5) * 8;
+
+    _populateSegmentPads(segment) {
+        const halfPads = PADS_PER_SEGMENT / 2;
+        const dummy = this._padDummy;
+        let jumpIdx = 0;
+        let boostIdx = 0;
+
+        for (let i = 0; i < segment.bumpMap.length; i++) {
+            const pad = segment.bumpMap[i];
+            const isBoost = i >= halfPads;
+            pad.isBoostPad = isBoost;
+
+            // Spread pads cleanly along the segment length and across lanes
+            const lane = (Math.random() < 0.5 ? -1 : 1) * (this.roadWidth * 0.24 + (Math.random() - 0.5) * 2.5);
+            const localZ = ((i + 0.5) / PADS_PER_SEGMENT - 0.5) * (this.roadLength - 14) + (Math.random() - 0.5) * 8;
+
+            pad.x = lane;
+            pad.z = localZ;
+
+            if (isBoost) {
+                pad.radius = 3.2;
+                pad.height = 0.08;
+                dummy.position.set(pad.x, 0.06, pad.z);
+                dummy.rotation.set(0, 0, 0);
+                dummy.scale.set(4.2, 1.0, 9.5);
+                dummy.updateMatrix();
+                segment.boostPadMesh.setMatrixAt(boostIdx++, dummy.matrix);
+            } else {
+                pad.radius = 3.4;
+                pad.height = 1.25;
+                dummy.position.set(pad.x, 0.22, pad.z);
+                dummy.rotation.set(0.14, 0, 0);
+                dummy.scale.set(4.8, 1.15, 7.2);
+                dummy.updateMatrix();
+                segment.jumpPadMesh.setMatrixAt(jumpIdx++, dummy.matrix);
+            }
         }
-        groundGeometry.attributes.uv.needsUpdate = true;
-        
+
+        segment.jumpPadMesh.instanceMatrix.needsUpdate = true;
+        segment.boostPadMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    _createCircularBoundary() {
+        const groundGeometry = new THREE.CircleGeometry(this.boundaryRadius, 96);
         const boundaryRoadSurface = new THREE.Mesh(groundGeometry, this.roadSurfaceMaterial);
         boundaryRoadSurface.rotation.x = -Math.PI / 2;
-        boundaryRoadSurface.position.y = -0.1; // Slightly below the road to avoid z-fighting
+        boundaryRoadSurface.position.y = -0.02;
         boundaryRoadSurface.receiveShadow = true;
         this.scene.add(boundaryRoadSurface);
-        
-        // Create boundary wall segments instead of a single large wall
-        this.createBoundaryWallSegments();
-        
-        // Create instanced pillars for better performance
-        this.createInstancedPillars();
+
+        this._createBoundaryWall();
+        this._createInstancedPillars();
     }
-    
-    createBoundaryWallSegments() {
-        // Create the boundary in segments for dynamic loading
-        const segmentCount = 64; // Increased from 32 to 64 for smoother boundary
-        const segmentAngle = (Math.PI * 2) / segmentCount;
-        
-        // Load wall texture
+
+    _createBoundaryWall() {
         const textureLoader = new THREE.TextureLoader();
-        const wallTexture = textureLoader.load('textures/wall.jpg');
+        const wallTexture = textureLoader.load('textures/wall.webp');
         wallTexture.wrapS = THREE.RepeatWrapping;
         wallTexture.wrapT = THREE.RepeatWrapping;
-        wallTexture.repeat.set(16, 2); // Adjust repeat values as needed for proper scaling
-        
-        // Create a material for the boundary wall - make it opaque
+        wallTexture.repeat.set(16, 2);
+        if ('colorSpace' in wallTexture && THREE.SRGBColorSpace) {
+            wallTexture.colorSpace = THREE.SRGBColorSpace;
+        }
+
         const wallMaterial = new THREE.MeshStandardMaterial({
             map: wallTexture,
-            color: 0xffffff, // Use white color to show texture properly
+            color: 0xffffff,
             roughness: 0.7,
-            metalness: 0.3,
-            side: THREE.DoubleSide,
-            transparent: false,
-            opacity: 1.0
+            metalness: 0.25,
+            side: THREE.DoubleSide
         });
-        
-        // Create a single continuous wall using CylinderGeometry instead of individual segments
+
         const wallGeometry = new THREE.CylinderGeometry(
-            this.boundaryRadius, // top radius
-            this.boundaryRadius + 10, // bottom radius slightly larger for a slope effect
-            this.boundaryHeight, // height
-            64, // radial segments - increased for smoother appearance
-            1, // height segments
-            true, // open-ended
-            0, // start angle
-            Math.PI * 2 // end angle - full circle
+            this.boundaryRadius,
+            this.boundaryRadius + 10,
+            this.boundaryHeight,
+            64,
+            1,
+            true,
+            0,
+            Math.PI * 2
         );
-        
-        // Adjust UV mapping for better texture distribution on cylinder
-        const uvs = wallGeometry.attributes.uv.array;
-        for (let i = 0; i < uvs.length; i += 2) {
-            // Scale U coordinate based on circumference for proper horizontal tiling
-            uvs[i] = uvs[i] * 16;
-        }
-        wallGeometry.attributes.uv.needsUpdate = true;
-        
+
         const wall = new THREE.Mesh(wallGeometry, wallMaterial);
-        wall.position.y = this.boundaryHeight / 2; // Position so bottom is at ground level
+        wall.position.y = this.boundaryHeight * 0.5;
         wall.castShadow = false;
         wall.receiveShadow = false;
         this.scene.add(wall);
-        
-        // Store the wall for reference
         this.boundaryWall = wall;
-        
-        // Create a glowing edge at the top of the wall
-        const edgeGeometry = new THREE.TorusGeometry(
-            this.boundaryRadius, // radius
-            1.0, // tube radius - increased for better visibility
-            16, // radial segments
-            64 // tubular segments
-        );
-        
+
+        // Glowing neon arena rim
+        const edgeGeometry = new THREE.TorusGeometry(this.boundaryRadius, 1.1, 12, 64);
         const edgeMaterial = new THREE.MeshStandardMaterial({
-            color: 0x00aaff,
+            color: 0x00ccff,
             emissive: 0x0088ff,
-            emissiveIntensity: 0.8, // Increased for better visibility
-            roughness: 0.3,
+            emissiveIntensity: 1.1,
+            roughness: 0.25,
             metalness: 0.7
         });
-        
+
         const edge = new THREE.Mesh(edgeGeometry, edgeMaterial);
         edge.rotation.x = Math.PI / 2;
         edge.position.y = this.boundaryHeight;
-        edge.castShadow = false;
         this.scene.add(edge);
-        
-        // Store the edge for reference
         this.boundaryEdge = edge;
     }
-    
-    createInstancedPillars() {
-        // Create instanced mesh for pillars (much more efficient than individual meshes)
-        const pillarCount = 32; // Number of pillars around the boundary
-        const pillarHeight = 25; // Increased height to match the taller wall
-        const pillarRadius = 5; // Increased radius for better visibility
-        const pillarDistance = this.boundaryRadius - 2; // Slightly inside the boundary wall
-        
-        // Create pillar geometry and material
+
+    _createInstancedPillars() {
+        const pillarCount = 32;
+        const pillarHeight = 26;
+        const pillarRadius = 4.5;
+        const pillarDistance = this.boundaryRadius - 2;
+
         const pillarGeometry = new THREE.CylinderGeometry(
-            pillarRadius, // top radius
-            pillarRadius * 1.5, // bottom radius
-            pillarHeight, // height
-            8, // radial segments
-            1 // height segments
+            pillarRadius,
+            pillarRadius * 1.4,
+            pillarHeight,
+            8,
+            1
         );
-        
+
         const pillarMaterial = new THREE.MeshStandardMaterial({
-            color: 0x888888,
-            roughness: 0.6,
-            metalness: 0.4
+            color: 0x6f7888,
+            roughness: 0.55,
+            metalness: 0.45
         });
-        
-        // Create instanced mesh for pillars
-        this.pillarInstances = new THREE.InstancedMesh(
-            pillarGeometry,
-            pillarMaterial,
-            pillarCount
-        );
-        
-        this.pillarInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+        this.pillarInstances = new THREE.InstancedMesh(pillarGeometry, pillarMaterial, pillarCount);
         this.pillarInstances.castShadow = false;
         this.pillarInstances.receiveShadow = false;
-        
-        // Set up matrix for each instance
-        const dummy = new THREE.Object3D();
-        
+
+        const dummy = this._padDummy;
+        dummy.rotation.set(0, 0, 0);
+        dummy.scale.set(1, 1, 1);
+
         for (let i = 0; i < pillarCount; i++) {
             const angle = (i / pillarCount) * Math.PI * 2;
-            const x = Math.cos(angle) * pillarDistance;
-            const z = Math.sin(angle) * pillarDistance;
-            
-            dummy.position.set(x, pillarHeight / 2, z);
+            dummy.position.set(
+                Math.cos(angle) * pillarDistance,
+                pillarHeight * 0.5,
+                Math.sin(angle) * pillarDistance
+            );
             dummy.updateMatrix();
-            
             this.pillarInstances.setMatrixAt(i, dummy.matrix);
         }
-        
+
         this.pillarInstances.instanceMatrix.needsUpdate = true;
         this.scene.add(this.pillarInstances);
-        
-        // Create point lights (reduced number for performance)
-        this.createBoundaryLights(pillarCount, pillarDistance, pillarHeight);
+
+        this._createBoundaryLights(pillarCount, pillarDistance, pillarHeight);
     }
-    
-    createBoundaryLights(pillarCount, pillarDistance, pillarHeight) {
-        // Keep a few accent lights; many point lights are expensive on laptops.
+
+    _createBoundaryLights(pillarCount, pillarDistance, pillarHeight) {
         const lightCount = Math.min(4, Math.floor(pillarCount / 8));
-        
-        // Create an array to store the lights
         this.boundaryLights = [];
-        
+
         for (let i = 0; i < lightCount; i++) {
             const pillarIndex = i * 8;
             const angle = (pillarIndex / pillarCount) * Math.PI * 2;
             const x = Math.cos(angle) * pillarDistance;
             const z = Math.sin(angle) * pillarDistance;
-            
-            const light = new THREE.PointLight(0x00aaff, 0.8, 100);
+
+            const light = new THREE.PointLight(0x00aaff, 0.8, 120);
             light.position.set(x, pillarHeight + 1, z);
-            light.visible = false; // Start with lights off
+            light.visible = false;
             this.scene.add(light);
-            
-            // Store the light with its angle for dynamic loading
+
             this.boundaryLights.push({
-                light: light,
-                angle: angle,
-                position: new THREE.Vector3(x, pillarHeight + 1, z)
+                light,
+                angle,
+                x,
+                z
             });
         }
     }
-    
-    // Create rough terrain spots all around the boundary
-    createBoundaryRoughTerrain() {
-        // Number of rough spots to create
-        const numSpots = 100; // Lots of spots across the boundary
-        
-        // Clear any existing bumps
-        this.terrainBumpMeshes.forEach(mesh => {
-            this.scene.remove(mesh);
-            if (mesh.geometry) mesh.geometry.dispose();
-        });
-        this.terrainBumpMeshes = [];
+
+    // Sleek glowing instanced jump-pads & boost-pads scattered across the arena
+    _createArenaPads() {
+        const numJumpPads = 64;
+        const numBoostPads = 36;
         this.terrainBumps = [];
-        
-        // Create random bumps across the boundary
-        for (let i = 0; i < numSpots; i++) {
-            // Random angle and distance from center
+
+        const jumpInstances = new THREE.InstancedMesh(this.jumpPadGeo, this.jumpPadMaterial, numJumpPads);
+        const boostInstances = new THREE.InstancedMesh(this.boostPadGeo, this.boostPadMaterial, numBoostPads);
+        const dummy = this._padDummy;
+
+        for (let i = 0; i < numJumpPads; i++) {
             const angle = Math.random() * Math.PI * 2;
-            // Distribute bumps across the entire boundary, but avoid the very center
-            const distance = Math.random() * (this.boundaryRadius * 0.95 - 50) + 50;
-            
-            // Calculate position
-            const x = Math.cos(angle) * distance;
-            const z = Math.sin(angle) * distance;
-            
-            // Random bump properties
-            const bumpRadius = Math.random() * 3 + 1.5;
-            const bumpHeight = Math.random() * 1.0 + 0.5;
-            
-            // Store bump information
+            const dist = Math.random() * (this.boundaryRadius * 0.92 - 55) + 55;
+            const x = Math.cos(angle) * dist;
+            const z = Math.sin(angle) * dist;
+            const yaw = Math.random() * Math.PI * 2;
+            const radius = 3.2 + Math.random() * 1.4;
+            const height = 1.0 + Math.random() * 0.65;
+
             this.terrainBumps.push({
-                position: new THREE.Vector3(x, 0, z),
-                radius: bumpRadius,
-                height: bumpHeight
+                x,
+                z,
+                radius,
+                height,
+                isBoostPad: false
             });
-            
+
+            dummy.position.set(x, 0.22, z);
+            dummy.rotation.set(0.14, yaw, 0);
+            dummy.scale.set(radius * 1.4, 1.15, radius * 2.0);
+            dummy.updateMatrix();
+            jumpInstances.setMatrixAt(i, dummy.matrix);
         }
 
-        if (this.showBumpDebug) {
-            const bumpMaterial = new THREE.MeshBasicMaterial({
-                color: 0xff0000,
-                transparent: true,
-                opacity: 0.7
+        for (let i = 0; i < numBoostPads; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const dist = Math.random() * (this.boundaryRadius * 0.9 - 45) + 45;
+            const x = Math.cos(angle) * dist;
+            const z = Math.sin(angle) * dist;
+            const yaw = Math.random() * Math.PI * 2;
+            const radius = 3.6;
+
+            this.terrainBumps.push({
+                x,
+                z,
+                radius,
+                height: 0.08,
+                isBoostPad: true
             });
-            const bumpGeometry = new THREE.SphereGeometry(1, 8, 8);
-            const bumpInstances = new THREE.InstancedMesh(
-                bumpGeometry,
-                bumpMaterial,
-                this.terrainBumps.length
-            );
-            const bumpTransform = new THREE.Object3D();
 
-            for (let i = 0; i < this.terrainBumps.length; i++) {
-                const bump = this.terrainBumps[i];
-                bumpTransform.position.set(
-                    bump.position.x,
-                    bump.height * 0.5,
-                    bump.position.z
-                );
-                bumpTransform.scale.set(bump.radius, bump.height * 0.5, bump.radius);
-                bumpTransform.updateMatrix();
-                bumpInstances.setMatrixAt(i, bumpTransform.matrix);
-            }
-
-            bumpInstances.instanceMatrix.needsUpdate = true;
-            this.scene.add(bumpInstances);
-            this.terrainBumpMeshes.push(bumpInstances);
+            dummy.position.set(x, 0.05, z);
+            dummy.rotation.set(0, yaw, 0);
+            dummy.scale.set(4.4, 1.0, 10.0);
+            dummy.updateMatrix();
+            boostInstances.setMatrixAt(i, dummy.matrix);
         }
+
+        jumpInstances.instanceMatrix.needsUpdate = true;
+        boostInstances.instanceMatrix.needsUpdate = true;
+        this.scene.add(jumpInstances);
+        this.scene.add(boostInstances);
     }
-    
-    // Add a method to check if a position is within the boundary
+
     isWithinBoundary(position) {
-        // Calculate distance from center (0,0,0) to the position (x,z plane only)
-        const distance = Math.sqrt(position.x * position.x + position.z * position.z);
-        // Return true if within boundary, false otherwise
-        return distance < this.boundaryRadius - 5; // 5 units buffer
+        const distSq = position.x * position.x + position.z * position.z;
+        const limit = this.boundaryRadius - 5;
+        return distSq < limit * limit;
     }
-    
-    // Update method to dynamically load boundary elements based on car position
+
     update(carPosition) {
-        // Recycle road segments for infinite road effect
+        if (!carPosition) return;
+
+        // Recycle pooled highway segments with ZERO allocations or geometry disposal
         for (let i = 0; i < this.segments.length; i++) {
             const segment = this.segments[i];
-            
-            // Reset wasRecycled flag at the beginning of each update
             segment.wasRecycled = false;
-            
-            // If car has passed this segment by a certain distance
+
             if (carPosition.z < segment.position.z - this.roadLength * 1.5) {
-                // Find the furthest segment in the direction of travel
-                const lastSegmentZ = this.segments.reduce((min, seg) => 
-                    seg.position.z < min ? seg.position.z : min, 0);
-                
-                // Move this segment to be the new furthest segment
-                const newZ = lastSegmentZ - this.roadLength;
+                let minZ = this.segments[0].position.z;
+                for (let j = 1; j < this.segments.length; j++) {
+                    if (this.segments[j].position.z < minZ) {
+                        minZ = this.segments[j].position.z;
+                    }
+                }
+
+                const newZ = minZ - this.roadLength;
                 segment.position.z = newZ;
-                
-                // Update all meshes in the segment
-                segment.meshes.forEach(mesh => {
-                    mesh.position.z = newZ;
-                });
-                
-                // Mark as recycled
+
+                for (let m = 0; m < segment.meshes.length; m++) {
+                    segment.meshes[m].position.z = newZ;
+                }
+
                 segment.wasRecycled = true;
-                
-                // If we have bump maps, regenerate them for the recycled segment
-                if (segment.bumpMap) {
-                    // Clear existing bump map
-                    segment.bumpMap = [];
-                    
-                    // Remove debug visualization meshes
-                    if (segment.debugMeshes) {
-                        segment.debugMeshes.forEach(mesh => {
-                            this.scene.remove(mesh);
-                            mesh.geometry.dispose();
-                            mesh.material.dispose();
-                        });
-                        segment.debugMeshes = [];
-                    }
-                    
-                    // Get the road mesh (first mesh in the segment)
-                    const roadMesh = segment.meshes[0];
-                    
-                    // Reset the geometry to flat
-                    const newGeometry = new THREE.PlaneGeometry(this.roadWidth, this.roadLength, 20, 20);
-                    
-                    // Add new random bumps
-                    this.addRoughTerrain(newGeometry, segment.bumpMap);
-                    
-                    // Update the mesh geometry
-                    roadMesh.geometry.dispose(); // Clean up old geometry
-                    roadMesh.geometry = newGeometry;
-                    
-                    if (this.showBumpDebug) {
-                        this.addBumpVisualization(segment, newZ);
+                this._populateSegmentPads(segment);
+            } else if (carPosition.z > segment.position.z + this.roadLength * 2.5) {
+                // Support driving in +Z direction as well
+                let maxZ = this.segments[0].position.z;
+                for (let j = 1; j < this.segments.length; j++) {
+                    if (this.segments[j].position.z > maxZ) {
+                        maxZ = this.segments[j].position.z;
                     }
                 }
-            }
-        }
-        
-        // Update dynamic boundary based on car position
-        this.updateDynamicBoundary(carPosition);
-        
-    }
-    
-    updateDynamicBoundary(carPosition) {
-        // With a continuous wall, we don't need to update visibility of individual segments
-        // The wall is always visible, and Three.js's built-in frustum culling will handle it
-        
-        // We can still update the lights based on car position for performance
-        if (this.boundaryLights) {
-            // Calculate angle from center to car position
-            const carAngle = Math.atan2(carPosition.z, carPosition.x);
-            
-            // Update lights visibility
-            this.boundaryLights.forEach(lightData => {
-                // Calculate angle difference
-                let angleDiff = Math.abs(lightData.angle - carAngle);
-                angleDiff = Math.min(angleDiff, Math.PI * 2 - angleDiff);
-                
-                // Calculate distance from car to light
-                const lightPos = lightData.position;
-                const distToLight = Math.sqrt(
-                    Math.pow(carPosition.x - lightPos.x, 2) + 
-                    Math.pow(carPosition.z - lightPos.z, 2)
-                );
-                
-                // Only show lights within the visible section angle and within visible distance
-                // Increased visible angle to 180 degrees for better lighting
-                lightData.light.visible = (angleDiff < Math.PI) && (distToLight < this.visibleDistance);
-            });
-        }
-    }
-    
-    // Add a method to visualize bumps
-    addBumpVisualization(segment, zPosition) {
-        // Create debug materials
-        const debugMaterial = new THREE.MeshBasicMaterial({ 
-            color: 0xff0000, 
-            transparent: true, 
-            opacity: 0.7, // Increased opacity
-            wireframe: false // Solid instead of wireframe
-        });
-        
-        const bumpGeometry = new THREE.SphereGeometry(1, 12, 12);
-        const bumpInstances = new THREE.InstancedMesh(
-            bumpGeometry,
-            debugMaterial,
-            segment.bumpMap.length
-        );
-        const bumpTransform = new THREE.Object3D();
 
-        for (let i = 0; i < segment.bumpMap.length; i++) {
-            const bump = segment.bumpMap[i];
-            bumpTransform.position.set(
-                bump.position.x,
-                bump.height * 0.5,
-                bump.position.y
-            );
-            bumpTransform.scale.set(bump.radius, bump.height * 0.5, bump.radius);
-            bumpTransform.updateMatrix();
-            bumpInstances.setMatrixAt(i, bumpTransform.matrix);
-        }
+                const newZ = maxZ + this.roadLength;
+                segment.position.z = newZ;
 
-        bumpInstances.position.z = zPosition;
-        bumpInstances.instanceMatrix.needsUpdate = true;
-        this.scene.add(bumpInstances);
-        segment.debugMeshes.push(bumpInstances);
-    }
-    
-    // Add a new method to create rough terrain
-    addRoughTerrain(geometry, bumpMap) {
-        const vertices = geometry.attributes.position.array;
-        const width = this.roadWidth;
-        const length = this.roadLength;
-        
-        // Number of bumps to add - increased for more bumps
-        const numBumps = Math.floor(Math.random() * 8) + 5; // 5-12 bumps per segment
-        
-        for (let i = 0; i < numBumps; i++) {
-            // Random position for the bump
-            const bumpX = (Math.random() * width) - (width / 2); // Position across road width
-            const bumpZ = (Math.random() * length) - (length / 2); // Position along road length
-            const bumpRadius = Math.random() * 3 + 1.5; // Increased radius between 1.5-4.5 units
-            const bumpHeight = Math.random() * 1.0 + 0.5; // Significantly increased height between 0.5-1.5 units
-            
-            // Store bump information for physics calculations
-            bumpMap.push({
-                position: new THREE.Vector2(bumpX, bumpZ),
-                radius: bumpRadius,
-                height: bumpHeight
-            });
-            
-            // Apply bump to vertices
-            for (let j = 0; j < vertices.length; j += 3) {
-                const vertX = vertices[j];
-                const vertZ = vertices[j + 2];
-                
-                // Calculate distance from bump center
-                const distance = Math.sqrt(
-                    Math.pow(vertX - bumpX, 2) + 
-                    Math.pow(vertZ - bumpZ, 2)
-                );
-                
-                // Apply bump if vertex is within bump radius
-                if (distance < bumpRadius) {
-                    // Smooth falloff from center of bump
-                    const falloff = 1 - (distance / bumpRadius);
-                    vertices[j + 1] += bumpHeight * falloff * falloff;
+                for (let m = 0; m < segment.meshes.length; m++) {
+                    segment.meshes[m].position.z = newZ;
                 }
+
+                segment.wasRecycled = true;
+                this._populateSegmentPads(segment);
             }
         }
-        
-        // Update geometry
-        geometry.attributes.position.needsUpdate = true;
-        geometry.computeVertexNormals();
+
+        this._updateBoundaryLights(carPosition);
     }
-    
-    // Add a method to check if the car is on a boundary bump
-    getBoundaryBumpAtPosition(position) {
-        const carContactRadius = 1.5;
-        // Check if the car is on any bump in the boundary
-        for (const bump of this.terrainBumps) {
-            const distance = Math.sqrt(
-                Math.pow(position.x - bump.position.x, 2) + 
-                Math.pow(position.z - bump.position.z, 2)
-            );
-            
-            if (distance < bump.radius + carContactRadius) {
-                // Calculate bump effect based on distance from center
-                const falloff = 1 - (distance / (bump.radius + carContactRadius));
-                const bumpEffect = bump.height * falloff * falloff;
-                
-                return {
-                    height: bumpEffect,
-                    normal: new THREE.Vector3(
-                        (position.x - bump.position.x) / distance * falloff,
-                        1,
-                        (position.z - bump.position.z) / distance * falloff
-                    ).normalize()
-                };
-            }
+
+    _updateBoundaryLights(carPosition) {
+        if (!this.boundaryLights.length) return;
+        const carAngle = Math.atan2(carPosition.z, carPosition.x);
+        const maxDistSq = this.visibleDistance * this.visibleDistance;
+
+        for (let i = 0; i < this.boundaryLights.length; i++) {
+            const lightData = this.boundaryLights[i];
+            let angleDiff = Math.abs(lightData.angle - carAngle);
+            if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
+
+            const dx = carPosition.x - lightData.x;
+            const dz = carPosition.z - lightData.z;
+            lightData.light.visible = (angleDiff < Math.PI) && (dx * dx + dz * dz < maxDistSq);
         }
-        
-        return null;
     }
-    
-    // Modify the existing getBumpAtPosition method to check both road and boundary bumps
+
+    // Shared Interface Contract: returns { height, normal, isBoostPad } | null (zero allocations)
     getBumpAtPosition(position) {
-        // First check road segment bumps
-        const roadBump = this.getRoadBumpAtPosition(position);
-        if (roadBump) {
-            return roadBump;
-        }
-        
-        // Then check boundary bumps
-        return this.getBoundaryBumpAtPosition(position);
+        const roadBump = this._getRoadBumpAtPosition(position);
+        if (roadBump) return roadBump;
+        return this._getArenaBumpAtPosition(position);
     }
-    
-    // Rename the original method to getRoadBumpAtPosition
-    getRoadBumpAtPosition(position) {
-        // Find which segment the car is on
-        const segment = this.segments.find(seg => 
-            position.z >= seg.position.z - this.roadLength / 2 && 
-            position.z <= seg.position.z + this.roadLength / 2
-        );
-        
-        if (!segment || !segment.bumpMap) {
-            return null;
+
+    _getRoadBumpAtPosition(position) {
+        const halfLen = this.roadLength * 0.5;
+        let segment = null;
+
+        for (let i = 0; i < this.segments.length; i++) {
+            const seg = this.segments[i];
+            if (position.z >= seg.position.z - halfLen && position.z <= seg.position.z + halfLen) {
+                segment = seg;
+                break;
+            }
         }
-        
-        // Convert world position to segment-local position
+
+        if (!segment) return null;
+
         const localX = position.x;
         const localZ = position.z - segment.position.z;
-        
-        // Check if the car is on any bump in this segment
-        const carContactRadius = 1.5;
-        for (const bump of segment.bumpMap) {
-            const distance = Math.sqrt(
-                Math.pow(localX - bump.position.x, 2) + 
-                Math.pow(localZ - bump.position.y, 2)
-            );
-            
-            if (distance < bump.radius + carContactRadius) {
-                // Calculate bump effect based on distance from center
-                const falloff = 1 - (distance / (bump.radius + carContactRadius));
+        const carContactRadius = 1.6;
+        const bumps = segment.bumpMap;
+
+        for (let i = 0; i < bumps.length; i++) {
+            const bump = bumps[i];
+            const dx = localX - bump.x;
+            const dz = localZ - bump.z;
+            const maxR = bump.radius + carContactRadius;
+            const distSq = dx * dx + dz * dz;
+
+            if (distSq < maxR * maxR) {
+                const distance = Math.sqrt(distSq);
+                const falloff = 1 - (distance / maxR);
                 const bumpEffect = bump.height * falloff * falloff;
-                
-                return {
-                    height: bumpEffect,
-                    normal: new THREE.Vector3(
-                        (localX - bump.position.x) / distance * falloff,
-                        1,
-                        (localZ - bump.position.y) / distance * falloff
-                    ).normalize()
-                };
+                const invDist = distance > 1e-5 ? 1 / distance : 0;
+
+                this._bumpNormal.set(
+                    dx * invDist * falloff,
+                    1,
+                    dz * invDist * falloff
+                ).normalize();
+
+                this._bumpResult.height = bumpEffect;
+                this._bumpResult.isBoostPad = bump.isBoostPad;
+                return this._bumpResult;
             }
         }
-        
+
+        return null;
+    }
+
+    _getArenaBumpAtPosition(position) {
+        const carContactRadius = 1.6;
+        const bumps = this.terrainBumps;
+
+        for (let i = 0; i < bumps.length; i++) {
+            const bump = bumps[i];
+            const dx = position.x - bump.x;
+            const dz = position.z - bump.z;
+            const maxR = bump.radius + carContactRadius;
+            const distSq = dx * dx + dz * dz;
+
+            if (distSq < maxR * maxR) {
+                const distance = Math.sqrt(distSq);
+                const falloff = 1 - (distance / maxR);
+                const bumpEffect = bump.height * falloff * falloff;
+                const invDist = distance > 1e-5 ? 1 / distance : 0;
+
+                this._bumpNormal.set(
+                    dx * invDist * falloff,
+                    1,
+                    dz * invDist * falloff
+                ).normalize();
+
+                this._bumpResult.height = bumpEffect;
+                this._bumpResult.isBoostPad = bump.isBoostPad;
+                return this._bumpResult;
+            }
+        }
+
         return null;
     }
 }
