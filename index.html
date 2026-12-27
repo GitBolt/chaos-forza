@@ -1,14 +1,11 @@
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		<title>THE ARENA — Chaos Forza</title>
+		<title>Chaos Forza</title>
 		<meta charset="UTF-8">
-		<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 		<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2305070c'/%3E%3Cpath d='M16 5l9 22-9-5-9 5z' fill='%2300e5ff'/%3E%3C/svg%3E">
 		<link rel="preload" href="car.glb" as="fetch" crossorigin>
-		<link rel="preconnect" href="https://fonts.googleapis.com">
-		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-		<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;800;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
 		<link rel="stylesheet" href="main.css">
 	</head>
 
@@ -16,197 +13,97 @@
 		<!-- WebGL Canvas Container -->
 		<div id="container"></div>
 
-		<!-- Speed Vignette & Impact Flash Overlays -->
+		<!-- Subtle Speed Vignette & Impact Flash -->
 		<div id="speed-vignette" aria-hidden="true"></div>
 		<div id="impact-flash" aria-hidden="true"></div>
 
-		<!-- Forza-Grade Motorsport HUD -->
+		<!-- Ultra-Clean Minimal Arcade HUD -->
 		<div id="hud-root">
-			<!-- Top-Left Minimal Brand Badge -->
-			<div id="hud-brand">
-				<span class="brand-accent"></span>
-				<div class="brand-text">
-					<span class="brand-title">THE ARENA</span>
-					<span class="brand-sub">CHAOS FORZA</span>
+			<!-- Top-Left: Score, Multiplier (>1), Wave & Active Power-Up -->
+			<div id="hud-top-left">
+				<div class="hud-row">
+					<div class="hud-pill score-pill">
+						<span id="hud-score" class="score-value">0</span>
+						<span id="hud-combo" class="combo-badge" hidden>x2</span>
+					</div>
+					<div id="hud-wave" class="hud-pill wave-pill">WAVE 1</div>
+				</div>
+				<div id="hud-powerup" class="hud-pill powerup-pill" hidden>
+					<span class="powerup-dot"></span>
+					<span id="hud-powerup-label">OVERDRIVE</span>
+					<span id="hud-powerup-time" class="powerup-time">8.0s</span>
 				</div>
 			</div>
 
-			<!-- Top-Center Score, Combo Multiplier & Event Feed -->
-			<div id="hud-score-cluster">
-				<div class="score-row">
-					<div class="score-pill glass-pill">
-						<span class="pill-label">SCORE</span>
-						<span id="hud-score" class="score-value">000,000</span>
-					</div>
-					<div id="hud-combo-pill" class="combo-pill glass-pill">
-						<span id="hud-combo-value" class="combo-value">x1</span>
-						<div class="combo-bar-track">
-							<div id="hud-combo-bar" class="combo-bar-fill"></div>
-						</div>
-					</div>
-				</div>
-				<div id="hud-event-feed" aria-live="polite"></div>
-			</div>
-
-			<!-- Top-Right Compact Telemetry Pill & Collapsible Controls -->
+			<!-- Top-Right: Kill Counter & Mute Button -->
 			<div id="hud-top-right">
-				<div class="telemetry-pill glass-pill">
-					<div class="telemetry-stat">
-						<span id="hud-fps" class="stat-val fps-good">60</span>
-						<span class="stat-unit">FPS</span>
+				<div class="hud-pill kills-pill" aria-label="Kills">
+					<svg class="kill-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+						<circle cx="10" cy="10" r="6"></circle>
+						<line x1="10" y1="2" x2="10" y2="5"></line>
+						<line x1="10" y1="15" x2="10" y2="18"></line>
+						<line x1="2" y1="10" x2="5" y2="10"></line>
+						<line x1="15" y1="10" x2="18" y2="10"></line>
+					</svg>
+					<span id="hud-kills" class="kills-value">0</span>
+				</div>
+				<button id="hud-mute-btn" class="hud-pill mute-btn" type="button" title="Toggle Audio (M)" aria-label="Toggle Audio">
+					<svg id="hud-mute-icon-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+						<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+						<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+						<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+					</svg>
+					<svg id="hud-mute-icon-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+						<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+						<line x1="23" y1="9" x2="17" y2="15"></line>
+						<line x1="17" y1="9" x2="23" y2="15"></line>
+					</svg>
+				</button>
+			</div>
+
+			<!-- Bottom-Right (Desktop) / Top-Center Compact Bar (Mobile): Speed, Nitro Bar & 3 Rocket Pips -->
+			<div id="hud-telemetry" class="hud-pill">
+				<div class="speed-group">
+					<span id="hud-speed" class="speed-value">0</span>
+					<span class="speed-unit">KM/H</span>
+				</div>
+				<div class="telemetry-bars">
+					<div class="nitro-track" aria-label="Nitro">
+						<div id="hud-nitro-fill" class="nitro-fill"></div>
 					</div>
-					<span class="pill-divider"></span>
-					<div class="telemetry-stat">
-						<span id="hud-kills" class="stat-val kills-val">0</span>
-						<span class="stat-unit">KILLS</span>
-					</div>
-					<span class="pill-divider"></span>
-					<button id="hud-mute-btn" class="hud-icon-btn" type="button" title="Toggle Audio (M)" aria-label="Toggle Audio">
-						<svg id="hud-mute-icon-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-							<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-							<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-							<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
-						</svg>
-						<svg id="hud-mute-icon-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
-							<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-							<line x1="23" y1="9" x2="17" y2="15"></line>
-							<line x1="17" y1="9" x2="23" y2="15"></line>
-						</svg>
-					</button>
-					<button id="hud-controls-toggle" class="hud-icon-btn" type="button" title="Controls" aria-label="Toggle Controls Hint">?</button>
-				</div>
-
-				<div id="hud-controls-hint" class="controls-hint glass-pill">
-					<span><kbd>WASD</kbd> Drive</span>
-					<span class="hint-dot">·</span>
-					<span><kbd>SHIFT</kbd> Nitro</span>
-					<span class="hint-dot">·</span>
-					<span><kbd>F</kbd> Drift</span>
-					<span class="hint-dot">·</span>
-					<span><kbd>SPACE</kbd>/<kbd>CLICK</kbd> Rockets</span>
-					<span class="hint-dot">·</span>
-					<span><kbd>M</kbd> Mute</span>
-				</div>
-			</div>
-
-			<!-- Center Screen-Space Lock-On Diamond -->
-			<div id="hud-lock-reticle" aria-hidden="true">
-				<div class="lock-diamond">
-					<span class="lock-corner tl"></span>
-					<span class="lock-corner tr"></span>
-					<span class="lock-corner bl"></span>
-					<span class="lock-corner br"></span>
-					<span class="lock-center-dot"></span>
-				</div>
-				<div class="lock-meta">
-					<span id="hud-lock-tag" class="lock-tag">LOCK</span>
-					<span id="hud-lock-dist" class="lock-dist">0m</span>
-				</div>
-			</div>
-
-			<!-- Center-Lower 3-Pip Rocket Ammo Arc -->
-			<div id="hud-ammo-cluster" aria-hidden="true">
-				<div class="ammo-pips">
-					<div class="ammo-pip" data-pip="0"><div class="ammo-pip-fill"></div></div>
-					<div class="ammo-pip" data-pip="1"><div class="ammo-pip-fill"></div></div>
-					<div class="ammo-pip" data-pip="2"><div class="ammo-pip-fill"></div></div>
-				</div>
-				<span class="ammo-label">ROCKETS</span>
-			</div>
-
-			<!-- Bottom-Left Circular Arena Radar -->
-			<div id="hud-radar-wrap" class="glass-pill">
-				<canvas id="hud-radar" width="168" height="168"></canvas>
-				<span class="radar-label">RADAR</span>
-			</div>
-
-			<!-- Bottom-Right Speedometer & Tachometer Gauge -->
-			<div id="hud-speedo-wrap" class="glass-pill">
-				<svg id="hud-speedo-svg" viewBox="0 0 240 240" width="220" height="220" aria-hidden="true">
-					<defs>
-						<linearGradient id="rpm-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-							<stop offset="0%" stop-color="#00e5ff" />
-							<stop offset="68%" stop-color="#29b6f6" />
-							<stop offset="86%" stop-color="#ffb300" />
-							<stop offset="100%" stop-color="#ff2a55" />
-						</linearGradient>
-						<linearGradient id="nitro-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-							<stop offset="0%" stop-color="#00b0ff" />
-							<stop offset="100%" stop-color="#00f0ff" />
-						</linearGradient>
-						<linearGradient id="nitro-boost-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-							<stop offset="0%" stop-color="#ff9100" />
-							<stop offset="100%" stop-color="#ffe57f" />
-						</linearGradient>
-						<filter id="glow-cyan" x="-30%" y="-30%" width="160%" height="160%">
-							<feGaussianBlur stdDeviation="3" result="blur" />
-							<feMerge>
-								<feMergeNode in="blur" />
-								<feMergeNode in="SourceGraphic" />
-							</feMerge>
-						</filter>
-					</defs>
-
-					<!-- Outer Nitro Track & Fill (240° sweep from 150° to 390°) -->
-					<circle class="nitro-track" cx="120" cy="120" r="106"
-						fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="5"
-						stroke-dasharray="444 666" stroke-linecap="round"
-						transform="rotate(150 120 120)" />
-					<circle id="hud-nitro-arc" class="nitro-fill" cx="120" cy="120" r="106"
-						fill="none" stroke="url(#nitro-grad)" stroke-width="5.5"
-						stroke-dasharray="444 666" stroke-dashoffset="0" stroke-linecap="round"
-						transform="rotate(150 120 120)" filter="url(#glow-cyan)" />
-
-					<!-- Inner RPM Track -->
-					<circle class="rpm-track" cx="120" cy="120" r="88"
-						fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="11"
-						stroke-dasharray="368.6 553" stroke-linecap="butt"
-						transform="rotate(150 120 120)" />
-
-					<!-- Redline Zone Accent (top ~18% of 240° arc) -->
-					<circle class="rpm-redline" cx="120" cy="120" r="88"
-						fill="none" stroke="rgba(255, 42, 85, 0.42)" stroke-width="11"
-						stroke-dasharray="66.3 553" stroke-linecap="butt"
-						transform="rotate(346.8 120 120)" />
-
-					<!-- Active RPM Arc -->
-					<circle id="hud-rpm-arc" class="rpm-fill" cx="120" cy="120" r="88"
-						fill="none" stroke="url(#rpm-grad)" stroke-width="11"
-						stroke-dasharray="368.6 553" stroke-dashoffset="368.6" stroke-linecap="butt"
-						transform="rotate(150 120 120)" />
-
-					<!-- Tick Marks Container (populated once by hud.js) -->
-					<g id="hud-rpm-ticks"></g>
-				</svg>
-
-				<div class="speedo-center">
-					<div class="speedo-status-row">
-						<span id="hud-drift-badge" class="status-tag tag-drift">DRIFT</span>
-						<span id="hud-nitro-badge" class="status-tag tag-nitro">NITRO</span>
-					</div>
-					<div id="hud-speed-val" class="speed-val">0</div>
-					<div class="speed-unit">KM/H</div>
-					<div class="gear-row">
-						<span class="gear-label">GEAR</span>
-						<span id="hud-gear-val" class="gear-val">1</span>
+					<div id="hud-rocket-pips" class="rocket-pips" aria-label="Rockets">
+						<div class="rocket-pip"><div class="rocket-pip-fill"></div></div>
+						<div class="rocket-pip"><div class="rocket-pip-fill"></div></div>
+						<div class="rocket-pip"><div class="rocket-pip-fill"></div></div>
 					</div>
 				</div>
-
-				<div class="nitro-footer">
-					<span class="nitro-text">NITRO</span>
-					<span id="hud-nitro-pct" class="nitro-pct">100%</span>
-				</div>
 			</div>
 
-			<!-- Sleek Mobile Touch Controls (hidden on desktop, shown on touch/mobile) -->
+			<!-- Center: Minimal Lock-On Bracket (only when locked) -->
+			<div id="hud-lock" aria-hidden="true">
+				<div class="lock-box">
+					<span class="lock-c tl"></span>
+					<span class="lock-c tr"></span>
+					<span class="lock-c bl"></span>
+					<span class="lock-c br"></span>
+				</div>
+				<div id="hud-lock-dist" class="lock-dist">0m</div>
+			</div>
+
+			<!-- Center-Upper: Brief Floating Trick Toast -->
+			<div id="hud-toast-feed" aria-live="polite"></div>
+
+			<!-- Mobile Touch Controls (hidden on desktop, zero overlap on portrait & landscape) -->
 			<div id="mobile-controls">
 				<div id="joystick-area">
 					<div id="joystick"></div>
 				</div>
 				<div class="mobile-actions">
 					<button id="drift-button" class="mobile-btn btn-drift" type="button">DRIFT</button>
-					<button id="boost-button" class="mobile-btn btn-boost" type="button">NITRO</button>
-					<button id="fire-button" class="mobile-btn btn-fire" type="button">FIRE</button>
+					<div class="mobile-primary-row">
+						<button id="boost-button" class="mobile-btn btn-boost" type="button">BOOST</button>
+						<button id="fire-button" class="mobile-btn btn-fire" type="button">FIRE</button>
+					</div>
 				</div>
 			</div>
 		</div>

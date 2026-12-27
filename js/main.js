@@ -20,13 +20,13 @@ const cpuCores = navigator.hardwareConcurrency || 4;
 const isLowEndMobile = isMobile && cpuCores <= 4;
 
 const ENEMY_COUNT = isLowEndMobile ? 8 : (isMobile ? 10 : 12);
-const ARCHETYPES = ['cruiser', 'interceptor', 'tank', 'cruiser', 'interceptor', 'cruiser'];
+const BASE_ARCHETYPES = ['cruiser', 'interceptor', 'tank', 'cruiser', 'interceptor', 'cruiser'];
 const SHADOW_MAP_SIZE = isLowEndMobile ? 512 : (isMobile ? 1024 : 2048);
 const SHADOW_FRUSTUM_HALF = 48;
 const SHADOW_TEXEL_SIZE = (SHADOW_FRUSTUM_HALF * 2) / SHADOW_MAP_SIZE;
 
 // =========================================================
-// RENDERER, SCENE, CAMERA & TEXEL-SNAPPED SHADOW LIGHT
+// RENDERER, SCENE, CAMERA & BALANCED LIGHTING
 // =========================================================
 
 const container = document.getElementById('container');
@@ -41,7 +41,7 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.85;
+renderer.toneMappingExposure = 1.05;
 renderer.shadowMap.enabled = !isLowEndMobile;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 container.appendChild(renderer.domElement);
@@ -51,12 +51,12 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.5, 2500);
 camera.position.set(0, 4.5, 11);
 
-// Subtle hemisphere fill + player-following directional sun
-const hemiLight = new THREE.HemisphereLight(0xdceeff, 0x262a36, 0.65);
+// Balanced sky/ground hemisphere fill + warm sun directional light (no over-bright double-lighting)
+const hemiLight = new THREE.HemisphereLight(0xd8e8ff, 0x2a2e38, 0.68);
 scene.add(hemiLight);
 
 const sunOffset = new THREE.Vector3(38, 68, 32);
-const directionalLight = new THREE.DirectionalLight(0xfff5e4, 1.35);
+const directionalLight = new THREE.DirectionalLight(0xfff3de, 1.15);
 directionalLight.position.copy(sunOffset);
 directionalLight.castShadow = !isLowEndMobile;
 directionalLight.shadow.mapSize.width = SHADOW_MAP_SIZE;
@@ -68,6 +68,7 @@ directionalLight.shadow.camera.right = SHADOW_FRUSTUM_HALF;
 directionalLight.shadow.camera.top = SHADOW_FRUSTUM_HALF;
 directionalLight.shadow.camera.bottom = -SHADOW_FRUSTUM_HALF;
 directionalLight.shadow.bias = -0.0005;
+directionalLight.shadow.normalBias = 0.04;
 scene.add(directionalLight);
 scene.add(directionalLight.target);
 
@@ -83,7 +84,7 @@ const input = new InputHandler();
 const hud = new HUD();
 const rockets = new RocketManager(scene, vfx);
 
-// Player car boots immediately with procedural wedge supercar (modelOrNull = null)
+// Player car boots immediately with procedural wedge supercar
 const carObject = new THREE.Object3D();
 scene.add(carObject);
 const car = new Car(carObject, null);
@@ -104,7 +105,7 @@ gltfLoader.load(
         model.traverse((obj) => {
             if (obj.isMesh) {
                 obj.castShadow = !isLowEndMobile;
-                obj.receiveShadow = !isLowEndMobile;
+                obj.receiveShadow = false;
             }
         });
         if (typeof car.swapModel === 'function') {
@@ -114,6 +115,8 @@ gltfLoader.load(
             mixer = new THREE.AnimationMixer(model);
             mixer.clipAction(gltf.animations[0]).play();
         }
+        // Compile newly attached car shaders once on swap
+        renderer.compile(scene, camera);
     },
     undefined,
     (err) => {
@@ -126,7 +129,7 @@ let audioUnlocked = false;
 function unlockAudioOnce() {
     if (audioUnlocked) return;
     audioUnlocked = true;
-    if (typeof sound.unlock === 'function') sound.unlock();
+    sound.unlock?.();
 }
 window.addEventListener('pointerdown', unlockAudioOnce, { passive: true });
 window.addEventListener('keydown', unlockAudioOnce, { passive: true });
@@ -135,18 +138,18 @@ window.addEventListener('touchstart', unlockAudioOnce, { passive: true });
 // Wire HUD mute button
 hud.onMuteClick(() => {
     unlockAudioOnce();
-    if (typeof sound.toggleMute === 'function') sound.toggleMute();
+    sound.toggleMute?.();
 });
 
 // =========================================================
-// ENEMY POOL (INSTANT SPAWN + SMOOTH RESPAWN)
+// ENEMY POOL (INSTANT SPAWN + WAVE ESCALATION)
 // =========================================================
 
 const enemies = [];
 const enemyRespawnTimers = [];
 const enemyNearMissCooldown = [];
 
-function createEnemySpawnPosition(minDistance = 95, maxDistance = 360) {
+function createEnemySpawnPosition(minDistance = 95, maxDistance = 340) {
     const angle = Math.random() * Math.PI * 2;
     const distance = minDistance + Math.random() * (maxDistance - minDistance);
     const origin = car.object.position;
@@ -166,8 +169,8 @@ function createEnemySpawnPosition(minDistance = 95, maxDistance = 360) {
 }
 
 for (let i = 0; i < ENEMY_COUNT; i++) {
-    const archetype = ARCHETYPES[i % ARCHETYPES.length];
-    const spawnPos = createEnemySpawnPosition(90, 340);
+    const archetype = BASE_ARCHETYPES[i % BASE_ARCHETYPES.length];
+    const spawnPos = createEnemySpawnPosition(90, 320);
     const enemy = new EnemyVehicle(scene, spawnPos, road, vfx, archetype);
     enemies.push(enemy);
     enemyRespawnTimers.push(0);
@@ -175,19 +178,34 @@ for (let i = 0; i < ENEMY_COUNT; i++) {
 }
 
 // =========================================================
-// GAMEPLAY STATE (AMMO, COMBO, SCORING, CAMERA FEEL)
+// ZERO FIRST-HIT LAG: GPU PREWARM BEFORE FIRST FRAME
+// =========================================================
+
+camera.lookAt(0, 1.5, -10);
+vfx.prewarm?.(renderer, camera);
+renderer.compile(scene, camera);
+
+// =========================================================
+// GAMEPLAY STATE (WAVES, POWER-UPS, AMMO, COMBO, CAMERA)
 // =========================================================
 
 const MAX_AMMO = 3;
-const AMMO_RECHARGE_TIME = 2.1;
+const AMMO_RECHARGE_TIME = 2.0;
 const FIRE_DEBOUNCE = 0.24;
-const COMBO_DECAY_TIME = 4.0;
-const LOCK_RANGE = 230;
-const LOCK_MIN_DOT = 0.86; // ~30 deg half-angle cone
+const OVERDRIVE_FIRE_DEBOUNCE = 0.16;
+const OVERDRIVE_DURATION = 8.0;
+const COMBO_DECAY_TIME = 4.2;
+const LOCK_RANGE = 235;
+const LOCK_MIN_DOT = 0.86;
+const KILLS_PER_WAVE = 5;
+const CHAIN_BLAST_RADIUS = 14;
+const EMP_BLAST_RADIUS = 45;
+const BOUNTY_SPAWN_INTERVAL = 28;
 
 const gameState = {
     score: 0,
     kills: 0,
+    wave: 1,
     combo: 1,
     comboTimer: 0,
     multiKillCount: 0,
@@ -195,11 +213,12 @@ const gameState = {
     ammo: MAX_AMMO,
     ammoRecharge: 0,
     fireCooldown: 0,
+    overdriveTimer: 0,
+    bountySpawnTimer: 18,
     driftBank: 0,
     driftBankTimer: 0,
     lockedEnemy: null,
     prevMuteToggle: false,
-    prevFire: false,
     hitstopTimer: 0,
     cameraShake: 0,
     boostVisual: 0,
@@ -222,19 +241,13 @@ const _vDesiredCam = new THREE.Vector3();
 const _vDesiredLook = new THREE.Vector3();
 const _vRocketPos = new THREE.Vector3();
 const _vImpulse = new THREE.Vector3();
+const _vChainDir = new THREE.Vector3();
+const _vEmpDir = new THREE.Vector3();
 const _vProj = new THREE.Vector3();
 const _vRearPos = new THREE.Vector3();
 const _vBackDir = new THREE.Vector3();
 
 // Reusable HUD data payloads
-const radarEnemiesPayload = [];
-const radarPayload = {
-    playerPos: car.object.position,
-    playerHeading: 0,
-    arenaRadius: road.boundaryRadius || 480,
-    enemies: radarEnemiesPayload,
-    lockedEnemy: null
-};
 const lockScreenPayload = {
     visible: false,
     x: 0,
@@ -247,6 +260,8 @@ const combatPayload = {
     combo: 1,
     comboTimer: 0,
     comboMaxTime: COMBO_DECAY_TIME,
+    wave: 1,
+    overdriveTimer: 0,
     kills: 0,
     ammo: MAX_AMMO,
     maxAmmo: MAX_AMMO,
@@ -261,7 +276,80 @@ let fpsAccum = 0;
 let currentFps = 60;
 
 // =========================================================
-// SCORING & COMBAT HELPERS
+// WAVE SCALING & SPECIAL ENEMY SPAWNERS
+// =========================================================
+
+function applyWaveScaling(enemy, wave) {
+    if (!enemy) return;
+    if (typeof enemy.setWaveDifficulty === 'function') {
+        enemy.setWaveDifficulty(wave);
+        return;
+    }
+    const mult = 1 + Math.min(0.65, (wave - 1) * 0.09);
+    if (typeof enemy._baseMaxSpeed !== 'number' && typeof enemy.maxSpeed === 'number') {
+        enemy._baseMaxSpeed = enemy.maxSpeed;
+    }
+    if (typeof enemy._baseMaxSpeed === 'number') {
+        enemy.maxSpeed = enemy._baseMaxSpeed * mult;
+    }
+}
+
+function spawnSpecialEnemy(archetype) {
+    // Only allow one active boss or bounty at a time so arena stays readable
+    for (let i = 0; i < enemies.length; i++) {
+        const e = enemies[i];
+        if (e && !e.destroyed && e.archetype === archetype) return;
+    }
+
+    const spawnPos = createEnemySpawnPosition(85, 190);
+    // Replace a destroyed slot first, otherwise add a special enemy up to ENEMY_COUNT + 2
+    for (let i = 0; i < enemies.length; i++) {
+        if (enemies[i] && enemies[i].destroyed) {
+            if (enemies[i].object) scene.remove(enemies[i].object);
+            const special = new EnemyVehicle(scene, spawnPos, road, vfx, archetype);
+            applyWaveScaling(special, gameState.wave);
+            enemies[i] = special;
+            enemyRespawnTimers[i] = 0;
+            enemyNearMissCooldown[i] = 0;
+            return;
+        }
+    }
+
+    if (enemies.length < ENEMY_COUNT + 2) {
+        const special = new EnemyVehicle(scene, spawnPos, road, vfx, archetype);
+        applyWaveScaling(special, gameState.wave);
+        enemies.push(special);
+        enemyRespawnTimers.push(0);
+        enemyNearMissCooldown.push(0);
+    }
+}
+
+function checkWaveProgression() {
+    const targetWave = Math.floor(gameState.kills / KILLS_PER_WAVE) + 1;
+    if (targetWave <= gameState.wave) return;
+
+    gameState.wave = targetWave;
+    sound.playWaveUp?.();
+    hud.triggerImpactFlash('cyan');
+
+    // Scale up existing enemies
+    for (let i = 0; i < enemies.length; i++) {
+        applyWaveScaling(enemies[i], gameState.wave);
+    }
+
+    if (gameState.wave % 2 === 0) {
+        hud.pushEvent(`WAVE ${gameState.wave} · BOSS INCOMING`, 0, '#ff3358');
+        spawnSpecialEnemy('boss');
+    } else {
+        hud.pushEvent(`WAVE ${gameState.wave}`, 0, '#00e5ff');
+        if (gameState.wave >= 3) {
+            spawnSpecialEnemy('bounty');
+        }
+    }
+}
+
+// =========================================================
+// SCORING, DAMAGE, CHAIN EXPLOSIONS & PICKUPS
 // =========================================================
 
 function awardPoints(label, basePoints, color = '#00e5ff', bumpCombo = true) {
@@ -269,7 +357,7 @@ function awardPoints(label, basePoints, color = '#00e5ff', bumpCombo = true) {
         const nextCombo = Math.min(10, gameState.combo + (gameState.comboTimer > 0 ? 1 : 0));
         if (nextCombo > gameState.combo) {
             gameState.combo = nextCombo;
-            if (typeof sound.playCombo === 'function') sound.playCombo(gameState.combo);
+            sound.playCombo?.(gameState.combo);
         } else if (gameState.comboTimer <= 0) {
             gameState.combo = 1;
         }
@@ -281,18 +369,66 @@ function awardPoints(label, basePoints, color = '#00e5ff', bumpCombo = true) {
     hud.pushEvent(label, total, color);
 }
 
-function registerTakedown(enemy, hitPos, isBoostRam = false) {
-    if (!enemy || enemy.destroyed) return;
+function triggerChainExplosion(originPos, sourceEnemy, chainDepth) {
+    if (chainDepth >= 2) return;
+    const radiusSq = CHAIN_BLAST_RADIUS * CHAIN_BLAST_RADIUS;
 
-    enemy.destroy(hitPos);
+    for (let i = 0; i < enemies.length; i++) {
+        const other = enemies[i];
+        if (!other || other === sourceEnemy || other.destroyed || !other.object) continue;
+
+        const oPos = other.object.position;
+        const dx = oPos.x - originPos.x;
+        const dz = oPos.z - originPos.z;
+        const distSq = dx * dx + dz * dz;
+
+        if (distSq <= radiusSq) {
+            const dist = Math.sqrt(distSq) || 1;
+            _vChainDir.set(dx / dist, 0.55, dz / dist).normalize();
+            damageEnemy(other, 2, oPos, _vChainDir, 'chain', chainDepth + 1);
+        }
+    }
+}
+
+function damageEnemy(enemy, dmg, hitPos, impulseDir, source = 'rocket', chainDepth = 0) {
+    if (!enemy || enemy.destroyed) return false;
+
+    const pos = hitPos || enemy.object.position;
+    const killed = enemy.takeDamage?.(dmg, pos, impulseDir) ?? (enemy.destroy(pos, impulseDir), true);
+
+    const dist = car.object.position.distanceTo(pos);
+
+    if (!killed) {
+        // Armored enemy (e.g. Boss Juggernaut) survived the hit
+        vfx.spawnSparks(pos, 14);
+        sound.playExplosion?.(dist * 1.35);
+        gameState.cameraShake = Math.min(1.0, gameState.cameraShake + 0.35);
+        const hpLeft = typeof enemy.hp === 'number' ? enemy.hp : 1;
+        hud.pushEvent(`BOSS ARMOR · ${hpLeft} HP`, 0, '#ffb300');
+        return false;
+    }
+
+    // Enemy destroyed!
     gameState.kills++;
-    gameState.hitstopTimer = 0.04; // 40ms micro-hitstop
-    gameState.cameraShake = Math.min(1.4, gameState.cameraShake + (isBoostRam ? 1.0 : 0.72));
+    gameState.hitstopTimer = source === 'emp' ? 0.025 : 0.038;
+    gameState.cameraShake = Math.min(
+        1.4,
+        gameState.cameraShake + (enemy.archetype === 'boss' ? 1.15 : (source === 'ram' ? 0.95 : 0.68))
+    );
 
-    const dist = car.object.position.distanceTo(hitPos);
-    if (typeof sound.playExplosion === 'function') sound.playExplosion(dist);
-    if (typeof car.addNitro === 'function') car.addNitro(isBoostRam ? 28 : 20);
-    hud.triggerImpactFlash(isBoostRam ? 'gold' : 'crimson');
+    sound.playExplosion?.(dist);
+
+    // Nitro & flash rewards
+    if (enemy.archetype === 'bounty') {
+        car.addNitro?.(100);
+        hud.triggerImpactFlash('gold');
+    } else if (enemy.archetype === 'boss') {
+        car.addNitro?.(45);
+        hud.triggerImpactFlash('gold');
+    } else {
+        car.addNitro?.(source === 'ram' ? 28 : 20);
+        hud.triggerImpactFlash(source === 'ram' ? 'gold' : 'crimson');
+    }
 
     // Multi-kill streak tracking
     if (gameState.elapsed - gameState.lastKillTime < 4.5) {
@@ -302,33 +438,115 @@ function registerTakedown(enemy, hitPos, isBoostRam = false) {
     }
     gameState.lastKillTime = gameState.elapsed;
 
-    const archetypeBonus = enemy.archetype === 'tank' ? 250 : (enemy.archetype === 'interceptor' ? 100 : 0);
-    const basePts = (isBoostRam ? 800 : 600) + archetypeBonus;
+    // Score calculation & clean toast label
+    let basePts = source === 'ram' ? 800 : 600;
+    let label = source === 'ram' ? 'BOOST RAM' : (source === 'chain' ? 'CHAIN BLAST' : (source === 'emp' ? 'EMP KILL' : 'TAKEDOWN'));
+    let color = source === 'ram' ? '#ffe066' : (source === 'emp' ? '#00e5ff' : '#ff3358');
 
-    let label = isBoostRam ? 'BOOST RAM' : 'TAKEDOWN';
-    let color = isBoostRam ? '#ffe066' : '#ff2a55';
+    if (enemy.archetype === 'boss') {
+        basePts = 1500;
+        label = 'BOSS DESTROYED!';
+        color = '#ffe066';
+    } else if (enemy.archetype === 'bounty') {
+        basePts = 1000;
+        label = 'BOUNTY CLAIMED!';
+        color = '#ffe066';
+    } else {
+        if (enemy.archetype === 'tank') basePts += 250;
+        else if (enemy.archetype === 'interceptor') basePts += 100;
 
-    if (gameState.multiKillCount === 2) {
-        label = isBoostRam ? 'DOUBLE RAM!' : 'DOUBLE KILL!';
-        color = '#ffb300';
-    } else if (gameState.multiKillCount === 3) {
-        label = 'TRIPLE KILL!';
-        color = '#ff6e40';
-    } else if (gameState.multiKillCount >= 4) {
-        label = 'RAMPAGE!';
-        color = '#ff2a55';
+        if (source === 'chain') {
+            basePts += 200;
+            color = '#ffb300';
+        } else if (gameState.multiKillCount === 2) {
+            label = source === 'ram' ? 'DOUBLE RAM!' : 'DOUBLE KILL!';
+            color = '#ffb300';
+        } else if (gameState.multiKillCount === 3) {
+            label = 'TRIPLE KILL!';
+            color = '#ff7043';
+        } else if (gameState.multiKillCount >= 4) {
+            label = 'RAMPAGE!';
+            color = '#ff3358';
+        }
     }
 
     awardPoints(label, basePts, color, true);
+
+    // Chain-reaction blast to nearby enemies within 14m
+    triggerChainExplosion(pos, enemy, chainDepth);
+
+    // Check wave advancement every 5 takedowns
+    checkWaveProgression();
+
+    return true;
 }
 
-function onRocketHit(enemy, hitPos, isDirect) {
+function handlePickup(pickup) {
+    if (!pickup || !pickup.type) return;
+    const carPos = car.object.position;
+
+    switch (pickup.type) {
+        case 'nitro':
+            car.addNitro?.(45);
+            sound.playPickup?.('nitro');
+            hud.triggerImpactFlash('cyan');
+            awardPoints('NITRO ORB', 150, '#00e5ff', false);
+            break;
+
+        case 'speedring':
+            _vImpulse.copy(_vForward).multiplyScalar(26);
+            car.applyImpulse?.(_vImpulse);
+            car.addNitro?.(25);
+            sound.playPickup?.('speedring');
+            hud.triggerImpactFlash('cyan');
+            gameState.cameraShake = Math.min(1.0, gameState.cameraShake + 0.25);
+            awardPoints('SPEED RING', 250, '#38ef7d', true);
+            break;
+
+        case 'overdrive':
+            gameState.overdriveTimer = OVERDRIVE_DURATION;
+            gameState.ammo = MAX_AMMO;
+            gameState.ammoRecharge = 0;
+            sound.playPickup?.('overdrive');
+            hud.triggerImpactFlash('gold');
+            awardPoints('OVERDRIVE!', 200, '#ffe066', false);
+            break;
+
+        case 'emp': {
+            vfx.spawnEmpWave?.(carPos);
+            sound.playEmp?.();
+            hud.triggerImpactFlash('cyan');
+            gameState.cameraShake = Math.min(1.4, gameState.cameraShake + 0.95);
+            hud.pushEvent('EMP BLAST!', 0, '#00e5ff');
+
+            const empRadiusSq = EMP_BLAST_RADIUS * EMP_BLAST_RADIUS;
+            for (let i = 0; i < enemies.length; i++) {
+                const enemy = enemies[i];
+                if (!enemy || enemy.destroyed || !enemy.object) continue;
+                const ePos = enemy.object.position;
+                const dx = ePos.x - carPos.x;
+                const dz = ePos.z - carPos.z;
+                const distSq = dx * dx + dz * dz;
+                if (distSq <= empRadiusSq) {
+                    const dist = Math.sqrt(distSq) || 1;
+                    _vEmpDir.set(dx / dist, 0.75, dz / dist).normalize();
+                    damageEnemy(enemy, 3, ePos, _vEmpDir, 'emp', 0);
+                }
+            }
+            break;
+        }
+    }
+}
+
+function onRocketHit(enemy, hitPos, _isDirect) {
     if (enemy && !enemy.destroyed) {
-        registerTakedown(enemy, hitPos || enemy.object.position, false);
+        const pos = hitPos || enemy.object.position;
+        _vImpulse.subVectors(pos, car.object.position).setY(0.35).normalize();
+        damageEnemy(enemy, 1, pos, _vImpulse, 'rocket', 0);
     } else if (hitPos) {
         const dist = car.object.position.distanceTo(hitPos);
-        if (typeof sound.playExplosion === 'function') sound.playExplosion(dist);
-        gameState.cameraShake = Math.min(1.2, gameState.cameraShake + 0.35);
+        sound.playExplosion?.(dist);
+        gameState.cameraShake = Math.min(1.2, gameState.cameraShake + 0.32);
     }
 }
 
@@ -348,8 +566,8 @@ function updateLockOn(carPos, forward) {
         const dot = forward.dot(_vToEnemy);
         if (dot < LOCK_MIN_DOT) continue;
 
-        // Favor enemies tightly centered in front cone and closer
-        const score = dot * 120 - dist * 0.25;
+        const priority = enemy.archetype === 'boss' ? 18 : (enemy.archetype === 'bounty' ? 14 : 0);
+        const score = dot * 120 - dist * 0.25 + priority;
         if (score > bestScore) {
             bestScore = score;
             bestEnemy = enemy;
@@ -357,11 +575,10 @@ function updateLockOn(carPos, forward) {
     }
 
     if (bestEnemy && bestEnemy !== gameState.lockedEnemy) {
-        if (typeof sound.playLockOn === 'function') sound.playLockOn();
+        sound.playLockOn?.();
     }
     gameState.lockedEnemy = bestEnemy;
 
-    // Project locked enemy into 2D screen space for HUD reticle
     if (bestEnemy && bestEnemy.object) {
         _vProj.copy(bestEnemy.object.position);
         _vProj.y += 1.8;
@@ -382,7 +599,6 @@ function updateLockOn(carPos, forward) {
 
 function updateShadowLight(carPos) {
     if (!directionalLight.castShadow) return;
-    // Texel-snapped shadow target follows the player car cleanly without shimmer
     const snapX = Math.round(carPos.x / SHADOW_TEXEL_SIZE) * SHADOW_TEXEL_SIZE;
     const snapZ = Math.round(carPos.z / SHADOW_TEXEL_SIZE) * SHADOW_TEXEL_SIZE;
     directionalLight.target.position.set(snapX, 0, snapZ);
@@ -395,11 +611,9 @@ function updateDynamicCamera(delta, telemetry, forward, right) {
     const isBoosting = !!telemetry.isBoosting;
     const isDrifting = !!telemetry.isDrifting;
 
-    // Subtle drift lateral sway so power-slides feel cinematic
     const targetSway = isDrifting ? THREE.MathUtils.clamp((telemetry.driftAngle || 0) * 3.2, -2.4, 2.4) : 0;
     camState.lateralSway = THREE.MathUtils.lerp(camState.lateralSway, targetSway, 1 - Math.exp(-6 * delta));
 
-    // Follow distance pulls back slightly at high speed / boost
     const followDist = 9.2 + speedRatio * 1.6 + (isBoosting ? 1.4 : 0);
     const followHeight = 3.55 + (telemetry.isAirborne ? 0.6 : 0);
 
@@ -411,7 +625,6 @@ function updateDynamicCamera(delta, telemetry, forward, right) {
     const posAlpha = 1 - Math.exp(-10.5 * delta);
     camState.currentPos.lerp(_vDesiredCam, posAlpha);
 
-    // Look ahead of the car
     _vDesiredLook.copy(carPos)
         .addScaledVector(forward, 10 + speedRatio * 5)
         .addScaledVector(right, camState.lateralSway * 0.35);
@@ -420,7 +633,6 @@ function updateDynamicCamera(delta, telemetry, forward, right) {
     const lookAlpha = 1 - Math.exp(-14 * delta);
     camState.currentLook.lerp(_vDesiredLook, lookAlpha);
 
-    // Apply decaying screen shake
     camera.position.copy(camState.currentPos);
     if (gameState.cameraShake > 0.005) {
         const s = gameState.cameraShake * 0.55;
@@ -432,7 +644,6 @@ function updateDynamicCamera(delta, telemetry, forward, right) {
 
     camera.lookAt(camState.currentLook);
 
-    // Dynamic FOV: 62 deg cruise -> 74 deg fast -> 84 deg Nitro Boost
     const targetFov = isBoosting ? 84 : (62 + Math.min(1, speedRatio) * 12);
     camState.currentFov = THREE.MathUtils.lerp(camState.currentFov, targetFov, 1 - Math.exp(-7 * delta));
     if (Math.abs(camera.fov - camState.currentFov) > 0.05) {
@@ -464,7 +675,7 @@ function animate() {
     const rawDelta = Math.min(clock.getDelta(), 0.05);
     gameState.elapsed += rawDelta;
 
-    // Rolling FPS measurement (updates every 0.25s)
+    // Rolling FPS measurement
     fpsFrames++;
     fpsAccum += rawDelta;
     if (fpsAccum >= 0.25) {
@@ -473,18 +684,18 @@ function animate() {
         fpsAccum = 0;
     }
 
-    // 40ms micro-hitstop on takedowns (pauses simulation briefly while keeping VFX/render crisp)
+    // Micro-hitstop on takedowns
     let delta = rawDelta;
     if (gameState.hitstopTimer > 0) {
         gameState.hitstopTimer -= rawDelta;
         delta = rawDelta * 0.12;
     }
 
-    // Read unified input state
+    // Unified input state
     const inputState = input.state || {
         throttle: input.keys['w'] || input.keys['arrowup'] ? 1 : 0,
         brake: input.keys['s'] || input.keys['arrowdown'] ? 1 : 0,
-        steer: (input.keys['a'] || input.keys['arrowleft'] ? 1 : 0) - (input.keys['d'] || input.keys['arrowright'] ? 1 : 0),
+        steer: (input.keys['d'] || input.keys['arrowright'] ? 1 : 0) - (input.keys['a'] || input.keys['arrowleft'] ? 1 : 0),
         fire: !!input.keys[' '],
         boost: !!input.keys['shift'],
         drift: !!(input.keys['f'] || input.keys['c']),
@@ -494,7 +705,7 @@ function animate() {
     // Edge-detected mute toggle ('M')
     if (inputState.muteToggle && !gameState.prevMuteToggle) {
         unlockAudioOnce();
-        if (typeof sound.toggleMute === 'function') sound.toggleMute();
+        sound.toggleMute?.();
     }
     gameState.prevMuteToggle = !!inputState.muteToggle;
 
@@ -517,21 +728,22 @@ function animate() {
             heading: car.object.rotation.y
         };
 
-    // Forward and right vectors from player car orientation
     _vForward.set(0, 0, -1).applyQuaternion(car.object.quaternion).normalize();
     _vRight.set(1, 0, 0).applyQuaternion(car.object.quaternion).normalize();
 
-    // Update road & texel-snapped shadow light
-    road.update(car.object.position);
+    // Update road (animates pickups & speed rings) + check pickups
+    road.update(car.object.position, delta);
+    const pickup = road.checkPickups?.(car.object.position);
+    if (pickup) {
+        handlePickup(pickup);
+    }
+
     updateShadowLight(car.object.position);
 
-    // Update animated car GLB mixer if present
     if (mixer) mixer.update(delta);
+    sound.updateEngine?.(telemetry);
 
-    // Update Web Audio engine synth
-    if (typeof sound.updateEngine === 'function') sound.updateEngine(telemetry);
-
-    // Emit drift smoke & boost afterburner exhaust via VFXManager
+    // Emit drift smoke & boost afterburner exhaust
     if (telemetry.isDrifting && !telemetry.isAirborne && Math.abs(telemetry.speed) > 12) {
         _vRearPos.copy(car.object.position).addScaledVector(_vForward, -2.1);
         _vRearPos.y += 0.25;
@@ -544,7 +756,11 @@ function animate() {
         vfx.emitExhaust(_vRearPos, _vBackDir, 0x00e5ff);
     }
 
-    // 2. Drift & Big-Air scoring
+    // 2. Drift, Drift-Boost & Big-Air scoring
+    if (carEvents.driftBoost || carEvents.driftBoostTriggered) {
+        awardPoints('DRIFT BOOST', 150, '#ffb300', true);
+    }
+
     if (carEvents.driftScoreDelta && carEvents.driftScoreDelta > 0) {
         gameState.driftBank += carEvents.driftScoreDelta;
         gameState.driftBankTimer += delta;
@@ -565,16 +781,24 @@ function animate() {
     if (carEvents.landed && carEvents.airTime && carEvents.airTime > 0.65) {
         const airPts = Math.round(250 + carEvents.airTime * 180);
         awardPoints('BIG AIR', airPts, '#00e5ff', true);
-        if (typeof car.addNitro === 'function') car.addNitro(18);
+        car.addNitro?.(18);
         gameState.cameraShake = Math.min(1.0, gameState.cameraShake + 0.35);
         vfx.spawnSparks(car.object.position, 10);
     }
 
-    // 3. Auto lock-on & 3-charge regenerating rockets
+    // 3. Overdrive timer, auto lock-on & rockets
+    if (gameState.overdriveTimer > 0) {
+        gameState.overdriveTimer = Math.max(0, gameState.overdriveTimer - rawDelta);
+    }
+    const isOverdrive = gameState.overdriveTimer > 0;
+
     updateLockOn(car.object.position, _vForward);
 
     if (gameState.fireCooldown > 0) gameState.fireCooldown -= rawDelta;
-    if (gameState.ammo < MAX_AMMO) {
+    if (isOverdrive) {
+        gameState.ammo = MAX_AMMO;
+        gameState.ammoRecharge = 0;
+    } else if (gameState.ammo < MAX_AMMO) {
         gameState.ammoRecharge += rawDelta / AMMO_RECHARGE_TIME;
         if (gameState.ammoRecharge >= 1) {
             gameState.ammo++;
@@ -584,8 +808,7 @@ function animate() {
         gameState.ammoRecharge = 0;
     }
 
-    const wantFire = !!inputState.fire;
-    if (wantFire && gameState.fireCooldown <= 0 && gameState.ammo > 0) {
+    if (inputState.fire && gameState.fireCooldown <= 0 && (isOverdrive || gameState.ammo > 0)) {
         _vRocketPos.copy(car.object.position).addScaledVector(_vForward, 2.2);
         _vRocketPos.y += 0.9;
 
@@ -594,22 +817,29 @@ function animate() {
             _vForward,
             telemetry.speed || 0,
             !!telemetry.isAirborne,
-            gameState.lockedEnemy
+            gameState.lockedEnemy,
+            isOverdrive
         );
 
-        gameState.ammo--;
-        gameState.fireCooldown = FIRE_DEBOUNCE;
-        gameState.cameraShake = Math.min(1.0, gameState.cameraShake + 0.14);
-        if (typeof sound.playRocket === 'function') sound.playRocket();
+        if (!isOverdrive) gameState.ammo--;
+        gameState.fireCooldown = isOverdrive ? OVERDRIVE_FIRE_DEBOUNCE : FIRE_DEBOUNCE;
+        gameState.cameraShake = Math.min(1.0, gameState.cameraShake + (isOverdrive ? 0.18 : 0.12));
+        sound.playRocket?.();
     }
-    gameState.prevFire = wantFire;
 
     // 4. Update rockets & check hits
     rockets.update(delta, enemies, onRocketHit);
     const activeRockets = rockets.activeRockets || [];
 
-    // 5. Update enemies, near-misses, boost-ram takedowns & smooth respawns
-    radarEnemiesPayload.length = 0;
+    // 5. Periodic Golden Bounty spawn
+    gameState.bountySpawnTimer -= rawDelta;
+    if (gameState.bountySpawnTimer <= 0) {
+        gameState.bountySpawnTimer = BOUNTY_SPAWN_INTERVAL;
+        spawnSpecialEnemy('bounty');
+        hud.pushEvent('GOLDEN BOUNTY SPOTTED!', 0, '#ffe066');
+    }
+
+    // 6. Update enemies, near-misses, boost-ram takedowns & smooth respawns
     const playerSpeed = Math.abs(telemetry.speed || 0);
     const playerSpeedKmh = telemetry.speedKmh || 0;
 
@@ -624,9 +854,25 @@ function animate() {
         if (enemy.destroyed) {
             enemy.update(delta, car.object.position, enemies, activeRockets);
             enemyRespawnTimers[i] += rawDelta;
-            if (enemyRespawnTimers[i] >= 3.5) {
+            const respawnDelay = (enemy.archetype === 'boss' || enemy.archetype === 'bounty') ? 6.0 : 3.2;
+            if (enemyRespawnTimers[i] >= respawnDelay) {
                 enemyRespawnTimers[i] = 0;
-                enemy.respawn(createEnemySpawnPosition(110, 360));
+                // Boss/bounty slots revert to normal archetypes on standard respawn
+                if (enemy.archetype === 'boss' || enemy.archetype === 'bounty') {
+                    if (enemy.object) scene.remove(enemy.object);
+                    const replacement = new EnemyVehicle(
+                        scene,
+                        createEnemySpawnPosition(110, 340),
+                        road,
+                        vfx,
+                        BASE_ARCHETYPES[i % BASE_ARCHETYPES.length]
+                    );
+                    applyWaveScaling(replacement, gameState.wave);
+                    enemies[i] = replacement;
+                } else {
+                    enemy.respawn(createEnemySpawnPosition(110, 340));
+                    applyWaveScaling(enemy, gameState.wave);
+                }
             }
             continue;
         }
@@ -634,42 +880,35 @@ function animate() {
         enemy.update(delta, car.object.position, enemies, activeRockets);
 
         const ePos = enemy.object.position;
-        radarEnemiesPayload.push({
-            x: ePos.x,
-            z: ePos.z,
-            archetype: enemy.archetype || 'cruiser',
-            isLocked: enemy === gameState.lockedEnemy
-        });
-
         const dx = ePos.x - car.object.position.x;
         const dz = ePos.z - car.object.position.z;
         const distSq = dx * dx + dz * dz;
 
         // Direct vehicle collision / Boost-Ram takedown
-        if (distSq < 25) { // 5.0m radius
-            if (telemetry.isBoosting || playerSpeed > 40) {
+        if (distSq < 25) {
+            if (telemetry.isBoosting || playerSpeed > 38) {
                 vfx.spawnSparks(ePos, 18);
-                registerTakedown(enemy, ePos, true);
+                _vImpulse.set(dx, 2.2, dz).normalize();
+                const ramDmg = enemy.archetype === 'boss' ? 2 : 3;
+                damageEnemy(enemy, ramDmg, ePos, _vImpulse, 'ram', 0);
             } else {
-                // Arcade bump impulse
                 const dist = Math.sqrt(distSq) || 1;
                 _vImpulse.set(-dx / dist, 0.15, -dz / dist).multiplyScalar(14);
-                if (typeof car.applyImpulse === 'function') car.applyImpulse(_vImpulse);
+                car.applyImpulse?.(_vImpulse);
                 vfx.spawnSparks(ePos, 10);
                 gameState.cameraShake = Math.min(1.0, gameState.cameraShake + 0.35);
             }
             enemyNearMissCooldown[i] = 2.5;
         } else if (distSq < 72 && playerSpeedKmh > 95 && enemyNearMissCooldown[i] <= 0) {
-            // Near miss (< 8.5m at high speed)
             enemyNearMissCooldown[i] = 3.0;
             awardPoints('NEAR MISS', 150, '#00e5ff', true);
-            if (typeof car.addNitro === 'function') car.addNitro(12);
-            if (typeof sound.playNearMiss === 'function') sound.playNearMiss();
+            car.addNitro?.(12);
+            sound.playNearMiss?.();
             hud.triggerImpactFlash('cyan');
         }
     }
 
-    // 6. Combo decay timer
+    // 7. Combo decay timer
     if (gameState.comboTimer > 0) {
         gameState.comboTimer -= rawDelta;
         if (gameState.comboTimer <= 0) {
@@ -678,39 +917,34 @@ function animate() {
         }
     }
 
-    // 7. Update pooled VFX & sky
+    // 8. Update pooled VFX & sky
     vfx.update(delta);
-    if (sky && typeof sky.updateSunPosition === 'function') {
-        sky.updateSunPosition(0.5);
-    }
+    sky.updateSunPosition?.(0.5);
 
-    // 8. Dynamic arcade camera
+    // 9. Dynamic arcade camera
     updateDynamicCamera(rawDelta, telemetry, _vForward, _vRight);
 
-    // 9. Speed vignette intensity (ramps with Nitro Boost & high speed)
+    // 10. Speed vignette intensity
     const targetBoostVis = telemetry.isBoosting
         ? 1.0
-        : THREE.MathUtils.clamp((playerSpeedKmh - 160) / 140, 0, 0.45);
+        : THREE.MathUtils.clamp((playerSpeedKmh - 160) / 140, 0, 0.42);
     gameState.boostVisual = THREE.MathUtils.lerp(gameState.boostVisual, targetBoostVis, 1 - Math.exp(-8 * rawDelta));
 
-    // 10. Update HUD
-    radarPayload.playerPos = car.object.position;
-    radarPayload.playerHeading = telemetry.heading !== undefined ? telemetry.heading : car.object.rotation.y;
-    radarPayload.arenaRadius = road.boundaryRadius || 480;
-    radarPayload.lockedEnemy = gameState.lockedEnemy;
-
+    // 11. Update minimal HUD
     combatPayload.score = gameState.score;
     combatPayload.combo = gameState.combo;
     combatPayload.comboTimer = gameState.comboTimer;
+    combatPayload.wave = gameState.wave;
+    combatPayload.overdriveTimer = gameState.overdriveTimer;
     combatPayload.kills = gameState.kills;
     combatPayload.ammo = gameState.ammo;
     combatPayload.ammoRechargeProgress = gameState.ammoRecharge;
     combatPayload.muted = !!sound.muted;
     combatPayload.boostIntensity = gameState.boostVisual;
 
-    hud.update(rawDelta, telemetry, combatPayload, radarPayload, lockScreenPayload, currentFps);
+    hud.update(rawDelta, telemetry, combatPayload, null, lockScreenPayload, currentFps);
 
-    // 11. Render frame
+    // 12. Render frame
     renderer.render(scene, camera);
 }
 

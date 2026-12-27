@@ -23,12 +23,18 @@ export class Road {
         this.pillarInstances = null;
         this.boundaryLights = [];
 
-        // Arena-wide jump pads & boost pads (zero debug spheres)
+        // Arena-wide jump pads, boost pads, mega ramps, speed rings & power-ups
         this.terrainBumps = [];
+        this.megaRamps = [];
+        this.speedRings = [];
+        this.powerUps = [];
+        this._animTime = 0;
 
         // Reusable scratch objects to guarantee ZERO per-frame allocations
         this._bumpNormal = new THREE.Vector3(0, 1, 0);
-        this._bumpResult = { height: 0, normal: this._bumpNormal, isBoostPad: false };
+        this._bumpResult = { height: 0, normal: this._bumpNormal, isBoostPad: false, isMegaRamp: false };
+        this._pickupPos = new THREE.Vector3();
+        this._pickupResult = { type: 'nitro', pos: this._pickupPos };
         this._padDummy = new THREE.Object3D();
 
         this._createProceduralTextures();
@@ -37,6 +43,9 @@ export class Road {
         this._createRoadSegments();
         this._createCircularBoundary();
         this._createArenaPads();
+        this._createMegaRamps();
+        this._createSpeedRings();
+        this._createPowerUps();
     }
 
     // Crisp procedural canvas asphalt diffuse, normal, and roughness maps (zero network requests)
@@ -208,9 +217,10 @@ export class Road {
         this.roughnessMap.wrapT = THREE.RepeatWrapping;
         this.roughnessMap.repeat.set(4, 16);
 
-        // 4. Glowing Chevron Texture for Jump-Pads & Boost-Pads
+        // 4. Glowing Chevron Texture for Jump-Pads, Boost-Pads & Mega Ramps
         this.jumpPadTexture = this._createPadChevronTexture('#00e5ff', '#004b6b', '#a8f9ff');
         this.boostPadTexture = this._createPadChevronTexture('#ff9900', '#5c2200', '#fff0a6');
+        this.megaRampTexture = this._createPadChevronTexture('#ff2a85', '#3b0722', '#ffe0f0');
     }
 
     _createPadChevronTexture(primary, bg, highlight) {
@@ -309,6 +319,64 @@ export class Road {
             metalness: 0.4,
             side: THREE.FrontSide
         });
+
+        this.megaRampMaterial = new THREE.MeshStandardMaterial({
+            map: this.megaRampTexture,
+            emissiveMap: this.megaRampTexture,
+            emissive: 0xff2a85,
+            emissiveIntensity: 1.15,
+            roughness: 0.28,
+            metalness: 0.35,
+            side: THREE.FrontSide
+        });
+
+        this.speedRingOuterMaterial = new THREE.MeshStandardMaterial({
+            color: 0x00e5ff,
+            emissive: 0x00c8ff,
+            emissiveIntensity: 1.6,
+            roughness: 0.2,
+            metalness: 0.6
+        });
+
+        this.speedRingInnerMaterial = new THREE.MeshBasicMaterial({
+            color: 0xffe66d,
+            transparent: true,
+            opacity: 0.85,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        this.nitroOrbMaterial = new THREE.MeshStandardMaterial({
+            color: 0x00f0ff,
+            emissive: 0x00c8ff,
+            emissiveIntensity: 1.8,
+            roughness: 0.15,
+            metalness: 0.4
+        });
+
+        this.overdriveCrateMaterial = new THREE.MeshStandardMaterial({
+            color: 0xff5500,
+            emissive: 0xff2a00,
+            emissiveIntensity: 1.7,
+            roughness: 0.22,
+            metalness: 0.45
+        });
+
+        this.empOrbMaterial = new THREE.MeshStandardMaterial({
+            color: 0xd06bff,
+            emissive: 0xa200ff,
+            emissiveIntensity: 1.8,
+            roughness: 0.15,
+            metalness: 0.4
+        });
+
+        this.powerUpHaloMaterial = new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            transparent: true,
+            opacity: 0.72,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
     }
 
     _createSharedGeometries() {
@@ -318,16 +386,34 @@ export class Road {
         this.sharedEdgeLineGeo = new THREE.PlaneGeometry(0.32, this.roadLength, 1, 1);
         this.sharedDashGeo = new THREE.PlaneGeometry(0.28, 5, 1, 1);
 
-        // Sleek chamfered jump-pad ramp (low wedge profile)
-        const rampShape = new THREE.Shape();
-        rampShape.moveTo(-1, 0);
-        rampShape.lineTo(1, 0);
-        rampShape.lineTo(0.85, 0.45);
-        rampShape.lineTo(-0.85, 0.45);
-        rampShape.closePath();
-
         this.jumpPadGeo = new THREE.BoxGeometry(1, 0.38, 1);
         this.boostPadGeo = new THREE.BoxGeometry(1, 0.09, 1);
+
+        // Big angled Mega Ramp wedge (11m wide, 18m long, 3.8m launch lip)
+        const wedgeShape = new THREE.Shape();
+        wedgeShape.moveTo(-9, 0);
+        wedgeShape.lineTo(9, 0);
+        wedgeShape.lineTo(9, 3.8);
+        wedgeShape.lineTo(-9, 0.15);
+        wedgeShape.closePath();
+
+        this.megaRampGeo = new THREE.ExtrudeGeometry(wedgeShape, {
+            depth: 11,
+            bevelEnabled: false
+        });
+        // Center width along X, slope along Z
+        this.megaRampGeo.translate(0, 0, -5.5);
+        this.megaRampGeo.rotateY(Math.PI / 2);
+
+        // Glowing Speed Ring / Boost Gate shared geometries
+        this.speedRingOuterGeo = new THREE.TorusGeometry(6.6, 0.44, 10, 28);
+        this.speedRingInnerGeo = new THREE.TorusGeometry(5.6, 0.2, 8, 24);
+
+        // Floating Power-Up shared geometries
+        this.nitroOrbGeo = new THREE.OctahedronGeometry(1.35, 0);
+        this.overdriveCrateGeo = new THREE.BoxGeometry(2.05, 2.05, 2.05);
+        this.empOrbGeo = new THREE.IcosahedronGeometry(1.4, 0);
+        this.powerUpHaloGeo = new THREE.TorusGeometry(2.25, 0.14, 8, 20);
     }
 
     _createRoadSegments() {
@@ -678,13 +764,312 @@ export class Road {
         this.scene.add(boostInstances);
     }
 
+    // Big angled Mega Ramps for huge airtime stunts
+    _createMegaRamps() {
+        const presets = [
+            { x: 18, z: -105, yaw: 0 },
+            { x: -18, z: -225, yaw: 0 },
+            { x: 110, z: -90, yaw: 0.7 },
+            { x: -120, z: -110, yaw: -0.8 },
+            { x: 190, z: 65, yaw: 2.1 },
+            { x: -185, z: 95, yaw: -2.2 },
+            { x: 280, z: -210, yaw: 0.5 },
+            { x: -290, z: -240, yaw: -0.6 },
+            { x: 65, z: 240, yaw: Math.PI },
+            { x: -85, z: 310, yaw: Math.PI + 0.3 }
+        ];
+
+        const rampInstances = new THREE.InstancedMesh(this.megaRampGeo, this.megaRampMaterial, presets.length);
+        rampInstances.castShadow = false;
+        rampInstances.receiveShadow = false;
+
+        const dummy = this._padDummy;
+        this.megaRamps = [];
+
+        for (let i = 0; i < presets.length; i++) {
+            const p = presets[i];
+            this.megaRamps.push({
+                x: p.x,
+                z: p.z,
+                yaw: p.yaw,
+                radius: 8.8,
+                height: 1.95,
+                isBoostPad: true,
+                isMegaRamp: true
+            });
+
+            dummy.position.set(p.x, 0.02, p.z);
+            dummy.rotation.set(0, p.yaw, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            rampInstances.setMatrixAt(i, dummy.matrix);
+        }
+
+        rampInstances.instanceMatrix.needsUpdate = true;
+        this.scene.add(rampInstances);
+        this.megaRampInstances = rampInstances;
+    }
+
+    // Glowing Speed Rings / Boost Gates across highway & arena
+    _createSpeedRings() {
+        const ringDefs = [
+            { x: 0, z: -65, yaw: 0 },
+            { x: 0, z: -180, yaw: 0 },
+            { x: 0, z: -320, yaw: 0 },
+            { x: 85, z: -40, yaw: 0.65 },
+            { x: -85, z: -55, yaw: -0.65 },
+            { x: 155, z: -170, yaw: 0.4 },
+            { x: -160, z: -185, yaw: -0.45 },
+            { x: 220, z: 20, yaw: 1.45 },
+            { x: -220, z: 30, yaw: -1.45 },
+            { x: 140, z: 175, yaw: 2.35 },
+            { x: -145, z: 180, yaw: -2.35 },
+            { x: 0, z: 160, yaw: Math.PI },
+            { x: 320, z: -90, yaw: 1.1 },
+            { x: -320, z: -110, yaw: -1.1 }
+        ];
+
+        const count = ringDefs.length;
+        this.speedRingOuterInstances = new THREE.InstancedMesh(this.speedRingOuterGeo, this.speedRingOuterMaterial, count);
+        this.speedRingInnerInstances = new THREE.InstancedMesh(this.speedRingInnerGeo, this.speedRingInnerMaterial, count);
+        this.speedRingOuterInstances.castShadow = false;
+        this.speedRingInnerInstances.castShadow = false;
+
+        const dummy = this._padDummy;
+        this.speedRings = [];
+
+        for (let i = 0; i < count; i++) {
+            const def = ringDefs[i];
+            const ring = {
+                x: def.x,
+                z: def.z,
+                y: 4.6,
+                yaw: def.yaw,
+                radius: 7.4,
+                cooldown: 0,
+                maxCooldown: 4.0,
+                phase: i * 0.7
+            };
+            this.speedRings.push(ring);
+
+            dummy.position.set(ring.x, ring.y, ring.z);
+            dummy.rotation.set(0, ring.yaw, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            this.speedRingOuterInstances.setMatrixAt(i, dummy.matrix);
+            this.speedRingInnerInstances.setMatrixAt(i, dummy.matrix);
+        }
+
+        this.speedRingOuterInstances.instanceMatrix.needsUpdate = true;
+        this.speedRingInnerInstances.instanceMatrix.needsUpdate = true;
+        this.scene.add(this.speedRingOuterInstances);
+        this.scene.add(this.speedRingInnerInstances);
+    }
+
+    // Floating Arena Power-Ups ('nitro' orb, 'overdrive' rocket crate, 'emp' blast orb)
+    _createPowerUps() {
+        const types = ['nitro', 'overdrive', 'emp'];
+        const perType = 9;
+        const total = types.length * perType;
+
+        // Starter power-ups right near the initial corridor + radial arena spread
+        const starterCoords = [
+            { type: 'nitro', x: -13, z: -42 },
+            { type: 'overdrive', x: 13, z: -88 },
+            { type: 'emp', x: 0, z: -135 }
+        ];
+
+        this.powerUps = [];
+        const typeCounts = { nitro: 0, overdrive: 0, emp: 0 };
+
+        for (let i = 0; i < starterCoords.length; i++) {
+            const s = starterCoords[i];
+            this.powerUps.push({
+                type: s.type,
+                typeIndex: typeCounts[s.type]++,
+                globalIndex: this.powerUps.length,
+                x: s.x,
+                z: s.z,
+                baseY: 2.15,
+                phase: i * 1.4,
+                cooldown: 0,
+                maxCooldown: 10.0,
+                scale: 1
+            });
+        }
+
+        let seed = 4242;
+        const rand = () => {
+            seed = (seed * 16807) % 2147483647;
+            return (seed - 1) / 2147483646;
+        };
+
+        while (this.powerUps.length < total) {
+            const type = types[this.powerUps.length % types.length];
+            if (typeCounts[type] >= perType) continue;
+
+            const idx = this.powerUps.length;
+            const angle = (idx / total) * Math.PI * 2 + (rand() - 0.5) * 0.45;
+            const dist = 75 + rand() * 420;
+            this.powerUps.push({
+                type,
+                typeIndex: typeCounts[type]++,
+                globalIndex: idx,
+                x: Math.cos(angle) * dist,
+                z: Math.sin(angle) * dist,
+                baseY: 2.15,
+                phase: rand() * Math.PI * 2,
+                cooldown: 0,
+                maxCooldown: 12.0,
+                scale: 1
+            });
+        }
+
+        this.powerUpMeshes = {
+            nitro: new THREE.InstancedMesh(this.nitroOrbGeo, this.nitroOrbMaterial, perType),
+            overdrive: new THREE.InstancedMesh(this.overdriveCrateGeo, this.overdriveCrateMaterial, perType),
+            emp: new THREE.InstancedMesh(this.empOrbGeo, this.empOrbMaterial, perType)
+        };
+        this.powerUpHaloInstances = new THREE.InstancedMesh(this.powerUpHaloGeo, this.powerUpHaloMaterial, total);
+
+        this.powerUpMeshes.nitro.castShadow = false;
+        this.powerUpMeshes.overdrive.castShadow = false;
+        this.powerUpMeshes.emp.castShadow = false;
+        this.powerUpHaloInstances.castShadow = false;
+
+        this.scene.add(this.powerUpMeshes.nitro);
+        this.scene.add(this.powerUpMeshes.overdrive);
+        this.scene.add(this.powerUpMeshes.emp);
+        this.scene.add(this.powerUpHaloInstances);
+
+        this._updatePowerUpTransforms(0);
+    }
+
+    _updatePowerUpTransforms(dt) {
+        const t = this._animTime;
+        const dummy = this._padDummy;
+
+        for (let i = 0; i < this.powerUps.length; i++) {
+            const p = this.powerUps[i];
+            if (p.cooldown > 0) {
+                p.cooldown = Math.max(0, p.cooldown - dt);
+                p.scale = 0;
+            } else if (p.scale < 1) {
+                p.scale = Math.min(1, p.scale + dt * 4.5);
+            }
+
+            const s = p.scale;
+            const bobY = p.baseY + Math.sin(t * 2.8 + p.phase) * 0.45;
+
+            if (s <= 0.001) {
+                dummy.position.set(p.x, -50, p.z);
+                dummy.rotation.set(0, 0, 0);
+                dummy.scale.set(0.0001, 0.0001, 0.0001);
+                dummy.updateMatrix();
+                this.powerUpMeshes[p.type].setMatrixAt(p.typeIndex, dummy.matrix);
+                this.powerUpHaloInstances.setMatrixAt(p.globalIndex, dummy.matrix);
+                continue;
+            }
+
+            // Core mesh spin & bob
+            dummy.position.set(p.x, bobY, p.z);
+            dummy.rotation.set(t * 1.1 + p.phase, t * 2.2 + p.phase, t * 0.7);
+            dummy.scale.set(s, s, s);
+            dummy.updateMatrix();
+            this.powerUpMeshes[p.type].setMatrixAt(p.typeIndex, dummy.matrix);
+
+            // Halo ring tilted counter-spin
+            dummy.rotation.set(Math.PI * 0.35 + Math.sin(t * 1.8 + p.phase) * 0.25, -t * 2.6 + p.phase, 0);
+            const haloPulse = s * (0.94 + Math.sin(t * 4.2 + p.phase) * 0.08);
+            dummy.scale.set(haloPulse, haloPulse, haloPulse);
+            dummy.updateMatrix();
+            this.powerUpHaloInstances.setMatrixAt(p.globalIndex, dummy.matrix);
+        }
+
+        this.powerUpMeshes.nitro.instanceMatrix.needsUpdate = true;
+        this.powerUpMeshes.overdrive.instanceMatrix.needsUpdate = true;
+        this.powerUpMeshes.emp.instanceMatrix.needsUpdate = true;
+        this.powerUpHaloInstances.instanceMatrix.needsUpdate = true;
+    }
+
+    _updateSpeedRings(dt) {
+        if (!this.speedRings.length) return;
+        const t = this._animTime;
+        const dummy = this._padDummy;
+
+        for (let i = 0; i < this.speedRings.length; i++) {
+            const ring = this.speedRings[i];
+            if (ring.cooldown > 0) {
+                ring.cooldown = Math.max(0, ring.cooldown - dt);
+            }
+
+            dummy.position.set(ring.x, ring.y, ring.z);
+            if (ring.cooldown > 0) {
+                dummy.rotation.set(0, ring.yaw, 0);
+                dummy.scale.set(0.0001, 0.0001, 0.0001);
+            } else {
+                const pulse = 0.95 + Math.sin(t * 5.0 + ring.phase) * 0.06;
+                dummy.rotation.set(0, ring.yaw, t * 2.4 + ring.phase);
+                dummy.scale.set(pulse, pulse, pulse);
+            }
+            dummy.updateMatrix();
+            this.speedRingInnerInstances.setMatrixAt(i, dummy.matrix);
+        }
+
+        this.speedRingInnerInstances.instanceMatrix.needsUpdate = true;
+    }
+
+    // Check if the player car collected a power-up or drove through a Speed Ring (zero allocations)
+    checkPickups(carPos) {
+        if (!carPos) return null;
+
+        // 1. Check floating arena power-ups
+        const powerUpRadiusSq = 4.6 * 4.6;
+        for (let i = 0; i < this.powerUps.length; i++) {
+            const p = this.powerUps[i];
+            if (p.cooldown > 0) continue;
+
+            const dx = carPos.x - p.x;
+            const dz = carPos.z - p.z;
+            if (dx * dx + dz * dz < powerUpRadiusSq && carPos.y < 7.5) {
+                p.cooldown = p.maxCooldown;
+                p.scale = 0;
+                this._pickupPos.set(p.x, p.baseY, p.z);
+                this._pickupResult.type = p.type;
+                return this._pickupResult;
+            }
+        }
+
+        // 2. Check glowing Speed Rings / Boost Gates
+        for (let i = 0; i < this.speedRings.length; i++) {
+            const r = this.speedRings[i];
+            if (r.cooldown > 0) continue;
+
+            const dx = carPos.x - r.x;
+            const dz = carPos.z - r.z;
+            if (dx * dx + dz * dz < r.radius * r.radius && carPos.y < 11.5) {
+                r.cooldown = r.maxCooldown;
+                this._pickupPos.set(r.x, r.y, r.z);
+                this._pickupResult.type = 'speedring';
+                return this._pickupResult;
+            }
+        }
+
+        return null;
+    }
+
     isWithinBoundary(position) {
         const distSq = position.x * position.x + position.z * position.z;
         const limit = this.boundaryRadius - 5;
         return distSq < limit * limit;
     }
 
-    update(carPosition) {
+    update(carPosition, delta = 0.016) {
+        const dt = Math.min(Math.max(delta || 0.016, 0), 0.1);
+        this._animTime += dt;
+        this._updatePowerUpTransforms(dt);
+        this._updateSpeedRings(dt);
+
         if (!carPosition) return;
 
         // Recycle pooled highway segments with ZERO allocations or geometry disposal
@@ -749,11 +1134,46 @@ export class Road {
         }
     }
 
-    // Shared Interface Contract: returns { height, normal, isBoostPad } | null (zero allocations)
+    // Shared Interface Contract: returns { height, normal, isBoostPad, isMegaRamp } | null (zero allocations)
     getBumpAtPosition(position) {
+        const megaBump = this._getMegaRampAtPosition(position);
+        if (megaBump) return megaBump;
         const roadBump = this._getRoadBumpAtPosition(position);
         if (roadBump) return roadBump;
         return this._getArenaBumpAtPosition(position);
+    }
+
+    _getMegaRampAtPosition(position) {
+        const carContactRadius = 2.0;
+        const ramps = this.megaRamps;
+
+        for (let i = 0; i < ramps.length; i++) {
+            const ramp = ramps[i];
+            const dx = position.x - ramp.x;
+            const dz = position.z - ramp.z;
+            const maxR = ramp.radius + carContactRadius;
+            const distSq = dx * dx + dz * dz;
+
+            if (distSq < maxR * maxR) {
+                const distance = Math.sqrt(distSq);
+                const falloff = 1 - (distance / maxR);
+                const bumpEffect = ramp.height * (0.45 + 0.55 * falloff);
+                const invDist = distance > 1e-5 ? 1 / distance : 0;
+
+                this._bumpNormal.set(
+                    dx * invDist * falloff * 0.4,
+                    1,
+                    dz * invDist * falloff * 0.4
+                ).normalize();
+
+                this._bumpResult.height = bumpEffect;
+                this._bumpResult.isBoostPad = true;
+                this._bumpResult.isMegaRamp = true;
+                return this._bumpResult;
+            }
+        }
+
+        return null;
     }
 
     _getRoadBumpAtPosition(position) {
@@ -796,6 +1216,7 @@ export class Road {
 
                 this._bumpResult.height = bumpEffect;
                 this._bumpResult.isBoostPad = bump.isBoostPad;
+                this._bumpResult.isMegaRamp = false;
                 return this._bumpResult;
             }
         }
@@ -828,6 +1249,7 @@ export class Road {
 
                 this._bumpResult.height = bumpEffect;
                 this._bumpResult.isBoostPad = bump.isBoostPad;
+                this._bumpResult.isMegaRamp = false;
                 return this._bumpResult;
             }
         }

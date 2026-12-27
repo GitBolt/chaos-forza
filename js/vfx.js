@@ -8,6 +8,8 @@ const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/
 const _color = new THREE.Color();
 const _dummy = new THREE.Object3D();
 const _zeroScale = new THREE.Vector3(0, 0, 0);
+const _prewarmPos = new THREE.Vector3();
+const _prewarmDir = new THREE.Vector3();
 
 const PARTICLE_VERTEX_SHADER = `
     attribute float aSize;
@@ -221,6 +223,21 @@ class PooledPointsLayer {
         this.alphaAttr.needsUpdate = true;
     }
 
+    resetAll() {
+        this.activeCount = 0;
+        this.cursor = 0;
+        for (let i = 0; i < this.capacity; i++) {
+            this.active[i] = 0;
+            this.positions[i * 3 + 1] = -9999;
+            this.alphas[i] = 0;
+            this.sizes[i] = 0;
+        }
+        this.posAttr.needsUpdate = true;
+        this.colAttr.needsUpdate = true;
+        this.sizeAttr.needsUpdate = true;
+        this.alphaAttr.needsUpdate = true;
+    }
+
     dispose() {
         this.scene.remove(this.points);
         this.geometry.dispose();
@@ -242,11 +259,14 @@ export class VFXManager {
         this.glowLayer = new PooledPointsLayer(scene, glowCapacity, this.glowTexture, true);
         this.smokeLayer = new PooledPointsLayer(scene, smokeCapacity, this.smokeTexture, false);
 
-        // Shared geometries for explosions
+        // Shared geometries for explosions & EMP waves
         this.fireballGeo = new THREE.IcosahedronGeometry(1, 2);
         this.coreGeo = new THREE.IcosahedronGeometry(1, 1);
         this.ringGeo = new THREE.RingGeometry(0.72, 1.0, 28);
         this.ringGeo.rotateX(-Math.PI / 2);
+        this.empRingGeo = new THREE.RingGeometry(0.84, 1.0, 48);
+        this.empRingGeo.rotateX(-Math.PI / 2);
+        this.empDomeGeo = new THREE.SphereGeometry(1, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.5);
 
         // Pooled explosion fireballs + cores + shockwave rings
         const explosionPoolSize = isMobile ? 10 : 16;
@@ -263,6 +283,7 @@ export class VFXManager {
             });
             const coreMesh = new THREE.Mesh(this.coreGeo, coreMat);
             coreMesh.visible = false;
+            coreMesh.frustumCulled = false;
             this.scene.add(coreMesh);
 
             const fireMat = new THREE.MeshBasicMaterial({
@@ -274,6 +295,7 @@ export class VFXManager {
             });
             const fireMesh = new THREE.Mesh(this.fireballGeo, fireMat);
             fireMesh.visible = false;
+            fireMesh.frustumCulled = false;
             this.scene.add(fireMesh);
 
             const ringMat = new THREE.MeshBasicMaterial({
@@ -286,6 +308,7 @@ export class VFXManager {
             });
             const ringMesh = new THREE.Mesh(this.ringGeo, ringMat);
             ringMesh.visible = false;
+            ringMesh.frustumCulled = false;
             this.scene.add(ringMesh);
 
             this.explosions.push({
@@ -302,13 +325,74 @@ export class VFXManager {
             });
         }
 
-        // Pooled dynamic explosion flash lights (2 max, zero scene add/remove churn)
+        // Pooled huge cyan EMP shockwaves
+        const empPoolSize = isMobile ? 2 : 4;
+        this.empWaves = [];
+        this.empCursor = 0;
+
+        for (let i = 0; i < empPoolSize; i++) {
+            const outerRingMat = new THREE.MeshBasicMaterial({
+                color: 0x00f0ff,
+                transparent: true,
+                opacity: 0,
+                side: THREE.DoubleSide,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            const outerRingMesh = new THREE.Mesh(this.empRingGeo, outerRingMat);
+            outerRingMesh.visible = false;
+            outerRingMesh.frustumCulled = false;
+            this.scene.add(outerRingMesh);
+
+            const innerRingMat = new THREE.MeshBasicMaterial({
+                color: 0xb8ffff,
+                transparent: true,
+                opacity: 0,
+                side: THREE.DoubleSide,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            const innerRingMesh = new THREE.Mesh(this.ringGeo, innerRingMat);
+            innerRingMesh.visible = false;
+            innerRingMesh.frustumCulled = false;
+            this.scene.add(innerRingMesh);
+
+            const domeMat = new THREE.MeshBasicMaterial({
+                color: 0x00c8ff,
+                transparent: true,
+                opacity: 0,
+                side: THREE.DoubleSide,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            const domeMesh = new THREE.Mesh(this.empDomeGeo, domeMat);
+            domeMesh.visible = false;
+            domeMesh.frustumCulled = false;
+            this.scene.add(domeMesh);
+
+            this.empWaves.push({
+                active: false,
+                age: 0,
+                duration: 0.65,
+                maxRadius: 42,
+                outerRingMesh,
+                outerRingMat,
+                innerRingMesh,
+                innerRingMat,
+                domeMesh,
+                domeMat
+            });
+        }
+
+        // Pooled dynamic flash lights: ALWAYS visible = true with intensity = 0 when idle
+        // so NUM_POINT_LIGHTS in Three.js shaders NEVER changes (eliminates first-hit shader recompile stall!)
         this.flashLights = [];
         this.flashCursor = 0;
         const lightCount = isMobile ? 1 : 2;
         for (let i = 0; i < lightCount; i++) {
             const light = new THREE.PointLight(0xff8822, 0, 48, 1.6);
-            light.visible = false;
+            light.position.set(0, -500, 0);
+            light.visible = true;
             this.scene.add(light);
             this.flashLights.push({
                 light,
@@ -367,6 +451,174 @@ export class VFXManager {
         this.scene.add(this.debrisMesh);
     }
 
+    /**
+     * Compile all VFX shaders & pipelines once at startup so the first explosion,
+     * spark burst, debris chunk, or EMP shockwave causes ZERO frame stalls.
+     */
+    prewarm(renderer, camera) {
+        if (!renderer || !camera) return;
+
+        camera.getWorldDirection(_prewarmDir);
+        _prewarmPos.copy(camera.position).addScaledVector(_prewarmDir, 12);
+
+        // Temporarily enable 1 slot of each VFX pool at tiny scale in front of camera
+        const ex = this.explosions[0];
+        if (ex) {
+            ex.coreMesh.position.copy(_prewarmPos);
+            ex.coreMesh.scale.setScalar(0.001);
+            ex.coreMat.opacity = 0.01;
+            ex.coreMesh.visible = true;
+
+            ex.fireMesh.position.copy(_prewarmPos);
+            ex.fireMesh.scale.setScalar(0.001);
+            ex.fireMat.opacity = 0.01;
+            ex.fireMesh.visible = true;
+
+            ex.ringMesh.position.copy(_prewarmPos);
+            ex.ringMesh.scale.setScalar(0.001);
+            ex.ringMat.opacity = 0.01;
+            ex.ringMesh.visible = true;
+        }
+
+        const emp = this.empWaves[0];
+        if (emp) {
+            emp.outerRingMesh.position.copy(_prewarmPos);
+            emp.outerRingMesh.scale.setScalar(0.001);
+            emp.outerRingMat.opacity = 0.01;
+            emp.outerRingMesh.visible = true;
+
+            emp.innerRingMesh.position.copy(_prewarmPos);
+            emp.innerRingMesh.scale.setScalar(0.001);
+            emp.innerRingMat.opacity = 0.01;
+            emp.innerRingMesh.visible = true;
+
+            emp.domeMesh.position.copy(_prewarmPos);
+            emp.domeMesh.scale.setScalar(0.001);
+            emp.domeMat.opacity = 0.01;
+            emp.domeMesh.visible = true;
+        }
+
+        // 1 tiny debris instance
+        _dummy.position.copy(_prewarmPos);
+        _dummy.scale.setScalar(0.001);
+        _dummy.updateMatrix();
+        this.debrisMesh.setMatrixAt(0, _dummy.matrix);
+        this.debrisMesh.instanceMatrix.needsUpdate = true;
+
+        // 1 tiny particle in each Points layer
+        this.glowLayer.spawn(_prewarmPos.x, _prewarmPos.y, _prewarmPos.z, 0, 0, 0, 1, 1, 1, 0.01, 0.01, 0.01, 0.05, 0, 0);
+        this.glowLayer.posAttr.needsUpdate = true;
+        this.glowLayer.colAttr.needsUpdate = true;
+        this.glowLayer.sizeAttr.needsUpdate = true;
+        this.glowLayer.alphaAttr.needsUpdate = true;
+
+        this.smokeLayer.spawn(_prewarmPos.x, _prewarmPos.y, _prewarmPos.z, 0, 0, 0, 1, 1, 1, 0.01, 0.01, 0.01, 0.05, 0, 0);
+        this.smokeLayer.posAttr.needsUpdate = true;
+        this.smokeLayer.colAttr.needsUpdate = true;
+        this.smokeLayer.sizeAttr.needsUpdate = true;
+        this.smokeLayer.alphaAttr.needsUpdate = true;
+
+        // Compile all shaders in the scene with PointLights active in shader graph
+        renderer.compile(this.scene, camera);
+
+        // Reset all temporary prewarm slots cleanly to idle
+        if (ex) {
+            ex.coreMesh.visible = false;
+            ex.coreMat.opacity = 0;
+            ex.fireMesh.visible = false;
+            ex.fireMat.opacity = 0;
+            ex.ringMesh.visible = false;
+            ex.ringMat.opacity = 0;
+        }
+        if (emp) {
+            emp.outerRingMesh.visible = false;
+            emp.outerRingMat.opacity = 0;
+            emp.innerRingMesh.visible = false;
+            emp.innerRingMat.opacity = 0;
+            emp.domeMesh.visible = false;
+            emp.domeMat.opacity = 0;
+        }
+
+        _dummy.position.set(0, -9999, 0);
+        _dummy.scale.copy(_zeroScale);
+        _dummy.updateMatrix();
+        this.debrisMesh.setMatrixAt(0, _dummy.matrix);
+        this.debrisMesh.instanceMatrix.needsUpdate = true;
+
+        this.glowLayer.resetAll();
+        this.smokeLayer.resetAll();
+    }
+
+    spawnEmpWave(pos, maxRadius = 42) {
+        if (!pos) return;
+        const px = pos.x;
+        const py = Math.max(0.25, pos.y || 0.25);
+        const pz = pos.z;
+
+        const slot = this.empWaves[this.empCursor];
+        this.empCursor = (this.empCursor + 1) % this.empWaves.length;
+
+        slot.active = true;
+        slot.age = 0;
+        slot.duration = 0.68;
+        slot.maxRadius = Math.max(12, maxRadius);
+
+        slot.outerRingMesh.position.set(px, 0.32, pz);
+        slot.outerRingMesh.scale.setScalar(1.2);
+        slot.outerRingMat.opacity = 1.0;
+        slot.outerRingMesh.visible = true;
+
+        slot.innerRingMesh.position.set(px, 0.48, pz);
+        slot.innerRingMesh.scale.setScalar(0.8);
+        slot.innerRingMat.opacity = 0.92;
+        slot.innerRingMesh.visible = true;
+
+        slot.domeMesh.position.set(px, 0.05, pz);
+        slot.domeMesh.scale.setScalar(1.0);
+        slot.domeMat.opacity = 0.45;
+        slot.domeMesh.visible = true;
+
+        // Cyan flash light (never toggles visible)
+        if (this.flashLights.length > 0) {
+            const fl = this.flashLights[this.flashCursor];
+            this.flashCursor = (this.flashCursor + 1) % this.flashLights.length;
+            fl.active = true;
+            fl.age = 0;
+            fl.duration = 0.38;
+            fl.peakIntensity = 26;
+            fl.light.color.setHex(0x00e5ff);
+            fl.light.position.set(px, py + 2.5, pz);
+            fl.light.intensity = fl.peakIntensity;
+        }
+
+        // Electric cyan radial spark ring
+        const sparkCount = isMobile ? 22 : 44;
+        for (let i = 0; i < sparkCount; i++) {
+            const theta = (i / sparkCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.12;
+            const spd = 22 + Math.random() * 24;
+            const vx = Math.cos(theta) * spd;
+            const vy = 2 + Math.random() * 6;
+            const vz = Math.sin(theta) * spd;
+
+            const hot = Math.random() > 0.45;
+            this.glowLayer.spawn(
+                px + Math.cos(theta) * 1.5,
+                py + 0.5 + Math.random() * 0.6,
+                pz + Math.sin(theta) * 1.5,
+                vx, vy, vz,
+                hot ? 0.65 : 0.0,
+                hot ? 0.98 : 0.92,
+                1.0,
+                1.4 + Math.random() * 1.0,
+                0.2,
+                1.0,
+                0.35 + Math.random() * 0.35,
+                -8,
+                1.8
+            );
+        }
+    }
+
     spawnExplosion(pos, scale = 1) {
         if (!pos) return;
         const s = Math.max(0.3, scale);
@@ -399,7 +651,7 @@ export class VFXManager {
         slot.ringMat.opacity = 0.9;
         slot.ringMesh.visible = true;
 
-        // 2. Pooled dynamic flash light
+        // 2. Pooled dynamic flash light (ALWAYS visible = true; only modulate intensity & color)
         if (this.flashLights.length > 0) {
             const fl = this.flashLights[this.flashCursor];
             this.flashCursor = (this.flashCursor + 1) % this.flashLights.length;
@@ -407,9 +659,9 @@ export class VFXManager {
             fl.age = 0;
             fl.duration = 0.28;
             fl.peakIntensity = 18 * s;
+            fl.light.color.setHex(0xff8822);
             fl.light.position.set(px, py + 1.5, pz);
             fl.light.intensity = fl.peakIntensity;
-            fl.light.visible = true;
         }
 
         // 3. Flying fiery debris chunks (InstancedMesh)
@@ -622,7 +874,36 @@ export class VFXManager {
             ex.ringMat.opacity = Math.max(0, (1 - t) * (1 - t) * 0.85);
         }
 
-        // 2. Update pooled flash lights
+        // 1b. Update huge cyan EMP shockwaves
+        for (let i = 0; i < this.empWaves.length; i++) {
+            const emp = this.empWaves[i];
+            if (!emp.active) continue;
+
+            emp.age += dt;
+            const t = emp.age / emp.duration;
+            if (t >= 1) {
+                emp.active = false;
+                emp.outerRingMesh.visible = false;
+                emp.innerRingMesh.visible = false;
+                emp.domeMesh.visible = false;
+                continue;
+            }
+
+            const easeOut = 1 - Math.pow(1 - t, 3);
+            const outerR = 1.2 + easeOut * emp.maxRadius;
+            emp.outerRingMesh.scale.setScalar(outerR);
+            emp.outerRingMat.opacity = Math.max(0, (1 - t) * (1 - t) * 0.95);
+
+            const innerR = 0.8 + easeOut * (emp.maxRadius * 0.72);
+            emp.innerRingMesh.scale.setScalar(innerR);
+            emp.innerRingMat.opacity = Math.max(0, (1 - t) * 0.7);
+
+            const domeR = 1.0 + easeOut * (emp.maxRadius * 0.55);
+            emp.domeMesh.scale.set(domeR, domeR * 0.35, domeR);
+            emp.domeMat.opacity = Math.max(0, (1 - t) * (1 - t) * 0.32);
+        }
+
+        // 2. Update pooled flash lights (keep visible = true forever; zero intensity when done)
         for (let i = 0; i < this.flashLights.length; i++) {
             const fl = this.flashLights[i];
             if (!fl.active) continue;
@@ -631,7 +912,7 @@ export class VFXManager {
             if (t >= 1) {
                 fl.active = false;
                 fl.light.intensity = 0;
-                fl.light.visible = false;
+                fl.light.position.set(0, -500, 0);
             } else {
                 const inv = 1 - t;
                 fl.light.intensity = fl.peakIntensity * inv * inv;
@@ -698,6 +979,8 @@ export class VFXManager {
         this.fireballGeo.dispose();
         this.coreGeo.dispose();
         this.ringGeo.dispose();
+        this.empRingGeo.dispose();
+        this.empDomeGeo.dispose();
 
         for (const ex of this.explosions) {
             this.scene.remove(ex.coreMesh);
@@ -706,6 +989,15 @@ export class VFXManager {
             ex.coreMat.dispose();
             ex.fireMat.dispose();
             ex.ringMat.dispose();
+        }
+
+        for (const emp of this.empWaves) {
+            this.scene.remove(emp.outerRingMesh);
+            this.scene.remove(emp.innerRingMesh);
+            this.scene.remove(emp.domeMesh);
+            emp.outerRingMat.dispose();
+            emp.innerRingMat.dispose();
+            emp.domeMat.dispose();
         }
 
         for (const fl of this.flashLights) {

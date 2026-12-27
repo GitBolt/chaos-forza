@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 
-const POOL_SIZE = 12;
+const POOL_SIZE = 24;
 const DIRECT_HIT_RADIUS = 1.35;
 const SPLASH_RADIUS = 11.5;
 const MAX_RANGE = 270;
 const BASE_SPEED = 62;
-const MAX_SPEED = 118;
-const ACCELERATION = 95;
+const MAX_SPEED = 128;
+const ACCELERATION = 105;
+const OVERDRIVE_FAN_RAD = (8 * Math.PI) / 180; // ±8° wing rockets
 
 // Scratch vectors (zero per-frame allocations)
 const _prevPos = new THREE.Vector3();
@@ -19,6 +20,8 @@ const _lookTarget = new THREE.Vector3();
 const _exhaustPos = new THREE.Vector3();
 const _exhaustDir = new THREE.Vector3();
 const _hitPos = new THREE.Vector3();
+const _fanDir = new THREE.Vector3();
+const _upAxis = new THREE.Vector3(0, 1, 0);
 
 function closestPointOnSegment(a, b, p, out) {
     _segDir.subVectors(b, a);
@@ -80,9 +83,19 @@ export class RocketManager {
 
         this._pool = [];
         this._activeList = [];
+        this._warmupFrames = 2;
 
         for (let i = 0; i < POOL_SIZE; i++) {
             this._pool.push(this._createRocketSlot());
+        }
+
+        // Pre-warm rocket shaders on boot frame 0 so first shot/hit causes ZERO shader stall
+        const warmSlot = this._pool[0];
+        if (warmSlot) {
+            warmSlot.object.position.set(0, -120, 0);
+            warmSlot.object.scale.setScalar(0.0001);
+            warmSlot.object.visible = true;
+            warmSlot.object.traverse((obj) => { obj.frustumCulled = false; });
         }
     }
 
@@ -136,30 +149,34 @@ export class RocketManager {
         return this._activeList;
     }
 
-    fire(pos, dir, carSpeed = 0, inAir = false, targetEnemy = null) {
-        if (!pos || !dir) return null;
-
-        // Find an inactive slot; if all busy, recycle the oldest rocket
-        let slot = null;
+    _acquireSlot() {
         let oldestAge = -1;
         let oldestSlot = this._pool[0];
 
         for (let i = 0; i < this._pool.length; i++) {
             const candidate = this._pool[i];
             if (!candidate.active) {
-                slot = candidate;
-                break;
+                return candidate;
             }
             if (candidate.age > oldestAge) {
                 oldestAge = candidate.age;
                 oldestSlot = candidate;
             }
         }
-        if (!slot) {
-            slot = oldestSlot;
+        return oldestSlot;
+    }
+
+    _spawnRocket(pos, dir, carSpeed, inAir, targetEnemy, yawOffsetRad, speedBonus, emitMuzzle) {
+        const slot = this._acquireSlot();
+
+        // Restore full scale & frustum culling if slot 0 was in warmup state
+        if (slot === this._pool[0] && this._warmupFrames > 0) {
+            this._warmupFrames = 0;
+            slot.object.scale.setScalar(1);
+            slot.object.traverse((obj) => { obj.frustumCulled = true; });
         }
 
-        // Direction setup
+        // Direction setup (zero allocations)
         slot.direction.copy(dir);
         if (!targetEnemy) {
             if (inAir) {
@@ -167,10 +184,17 @@ export class RocketManager {
             } else {
                 slot.direction.y = 0;
             }
-            // Subtle micro-spread when unguided
-            slot.direction.x += (Math.random() - 0.5) * 0.03;
-            slot.direction.z += (Math.random() - 0.5) * 0.03;
+            if (yawOffsetRad === 0) {
+                // Subtle micro-spread when unguided single shot
+                slot.direction.x += (Math.random() - 0.5) * 0.03;
+                slot.direction.z += (Math.random() - 0.5) * 0.03;
+            }
         }
+
+        if (yawOffsetRad !== 0) {
+            slot.direction.applyAxisAngle(_upAxis, yawOffsetRad);
+        }
+
         if (slot.direction.lengthSq() < 1e-6) {
             slot.direction.set(0, 0, -1);
         } else {
@@ -184,7 +208,7 @@ export class RocketManager {
         _lookTarget.copy(slot.object.position).add(slot.direction);
         slot.object.lookAt(_lookTarget);
 
-        slot.speed = Math.min(MAX_SPEED, Math.max(BASE_SPEED, (carSpeed || 0) + 38));
+        slot.speed = Math.min(MAX_SPEED, Math.max(BASE_SPEED + speedBonus, (carSpeed || 0) + 38 + speedBonus));
         slot.distanceTraveled = 0;
         slot.age = 0;
         slot.exhaustAccum = 0;
@@ -193,12 +217,29 @@ export class RocketManager {
         slot.object.visible = true;
 
         // Muzzle flash burst
-        if (this.vfx) {
+        if (emitMuzzle && this.vfx) {
             _exhaustDir.copy(slot.direction).negate();
             this.vfx.emitExhaust(slot.object.position, _exhaustDir, 0xffdd77);
             this.vfx.spawnSparks(slot.object.position, 5);
         }
 
+        return slot;
+    }
+
+    fire(pos, dir, carSpeed = 0, inAir = false, targetEnemy = null, overdrive = false) {
+        if (!pos || !dir) return null;
+
+        if (overdrive) {
+            // Fast 3-rocket fan salvo: center homing + ±8° wing rockets (zero allocations)
+            _fanDir.copy(dir);
+            const center = this._spawnRocket(pos, _fanDir, carSpeed, inAir, targetEnemy, 0, 16, true);
+            this._spawnRocket(pos, _fanDir, carSpeed, inAir, null, OVERDRIVE_FAN_RAD, 14, false);
+            this._spawnRocket(pos, _fanDir, carSpeed, inAir, null, -OVERDRIVE_FAN_RAD, 14, false);
+            this._rebuildActiveList();
+            return center;
+        }
+
+        const slot = this._spawnRocket(pos, dir, carSpeed, inAir, targetEnemy, 0, 0, true);
         this._rebuildActiveList();
         return slot;
     }
@@ -255,6 +296,16 @@ export class RocketManager {
     }
 
     update(delta, enemies = null, onHit = null) {
+        if (this._warmupFrames > 0) {
+            this._warmupFrames--;
+            if (this._warmupFrames === 0 && this._pool[0] && !this._pool[0].active) {
+                const warmSlot = this._pool[0];
+                warmSlot.object.visible = false;
+                warmSlot.object.scale.setScalar(1);
+                warmSlot.object.traverse((obj) => { obj.frustumCulled = true; });
+            }
+        }
+
         const dt = Math.min(delta || 0, 0.1);
         if (dt <= 0) return;
 

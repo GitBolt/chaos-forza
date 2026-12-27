@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 
 const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+const isLowEndMobile = isMobile && (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
 
 // Reusable math constants
 const KMH_PER_UNIT = 4.2; // 45 u/s ≈ 189 km/h, 72 u/s boost ≈ 302 km/h
@@ -33,17 +34,17 @@ export class Car {
         // Attach twin afterburner exhaust cones to chassisGroup (persists across swapModel)
         this._buildAfterburners();
 
-        // Handling & speed tuning (units/sec)
-        this.maxForwardSpeed = 45;
-        this.boostMaxSpeed = 72;
-        this.maxReverseSpeed = 14;
-        this.acceleration = 30;
-        this.boostAcceleration = 54;
-        this.deceleration = 9.5;
-        this.brakeForce = 44;
-        this.turnSpeed = 2.95;
+        // Handling & speed tuning (units/sec) — tight, playful arcade Forza feel
+        this.maxForwardSpeed = 48;
+        this.boostMaxSpeed = 76;
+        this.maxReverseSpeed = 15;
+        this.acceleration = 34;
+        this.boostAcceleration = 60;
+        this.deceleration = 9.0;
+        this.brakeForce = 46;
+        this.turnSpeed = 3.25;
 
-        // Arcade grip & drift physics
+        // Arcade grip & drift physics + Drift-Boost Release
         this.velocity = new THREE.Vector3();
         this.direction = new THREE.Vector3(0, 0, -1);
         this.right = new THREE.Vector3(1, 0, 0);
@@ -53,6 +54,8 @@ export class Car {
         this.driftAngle = 0;
         this.isDrifting = false;
         this.driftBlend = 0; // 0 = full grip, 1 = full drift
+        this.driftDuration = 0; // Seconds spent in continuous drift
+        this.driftBoostTimer = 0; // Remaining mini-turbo surge duration (1.0s on release)
 
         // Nitro boost state (0–100)
         this.nitro = 100;
@@ -99,7 +102,8 @@ export class Car {
             landed: false,
             airTime: 0,
             jumpTriggered: false,
-            driftScoreDelta: 0
+            driftScoreDelta: 0,
+            driftBoostTriggered: false
         };
         this._telemetry = {
             speed: 0,
@@ -334,6 +338,70 @@ export class Car {
         this.chassisGroup.add(model);
     }
 
+    _normalizeMaterial(orig, meshNameLower) {
+        if (!orig) return orig;
+        const matNameLower = (orig.name || '').toLowerCase();
+        const combined = meshNameLower + ' ' + matNameLower;
+
+        const isGlass = Boolean(orig.transparent) ||
+            (orig.opacity !== undefined && orig.opacity < 0.95) ||
+            /glass|window|windshield|windscreen|headlight_cover/.test(combined);
+        const isTire = /tire|tyre|rubber|tread/.test(combined);
+        const isBrakeLight = /tail|brake|rear_light/.test(combined);
+
+        let metalness = orig.metalness !== undefined ? orig.metalness : 0.45;
+        let roughness = orig.roughness !== undefined ? orig.roughness : 0.32;
+        let envMapIntensity = 0.85;
+
+        if (isGlass) {
+            metalness = 0.22;
+            roughness = 0.14;
+            envMapIntensity = 1.05;
+        } else if (isTire) {
+            metalness = 0.05;
+            roughness = 0.82;
+            envMapIntensity = 0.35;
+        } else {
+            // Clamp extreme metalness/roughness to eliminate harsh dark bands & specular artifacts
+            metalness = Math.max(0.08, Math.min(0.68, metalness));
+            roughness = Math.max(0.24, Math.min(0.86, roughness));
+            envMapIntensity = isMobile ? 0.7 : 0.9;
+        }
+
+        const mat = new THREE.MeshStandardMaterial({
+            name: orig.name || '',
+            map: orig.map || null,
+            normalMap: isLowEndMobile ? null : (orig.normalMap || null),
+            normalScale: orig.normalScale ? orig.normalScale.clone() : new THREE.Vector2(1, 1),
+            roughnessMap: orig.roughnessMap || null,
+            metalnessMap: orig.metalnessMap || null,
+            aoMap: orig.aoMap || null,
+            aoMapIntensity: orig.aoMapIntensity !== undefined ? orig.aoMapIntensity : 1.0,
+            emissiveMap: orig.emissiveMap || null,
+            alphaMap: orig.alphaMap || null,
+            color: orig.color ? orig.color.clone() : new THREE.Color(0xcccccc),
+            metalness,
+            roughness,
+            envMapIntensity,
+            flatShading: false,
+            vertexColors: Boolean(orig.vertexColors),
+            transparent: isGlass ? true : Boolean(orig.transparent),
+            opacity: isGlass
+                ? Math.max(0.32, Math.min(0.75, orig.opacity !== undefined ? orig.opacity : 0.55))
+                : (orig.opacity !== undefined ? orig.opacity : 1.0),
+            alphaTest: orig.alphaTest || 0,
+            side: orig.side !== undefined ? orig.side : THREE.FrontSide,
+            emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
+            emissiveIntensity: orig.emissiveIntensity || 0
+        });
+
+        if (isBrakeLight) {
+            this.brakeLightMaterials.push(mat);
+        }
+
+        return mat;
+    }
+
     _enhanceImportedModel(model) {
         this.frontWheelPivots = [];
         this.wheelMeshes = [];
@@ -342,41 +410,25 @@ export class Car {
         model.traverse((child) => {
             if (!child.isMesh) return;
 
+            // Cast crisp shadow onto road, disable self-shadowing to prevent dark shadow-acne bands
+            child.castShadow = !isLowEndMobile;
+            child.receiveShadow = false;
+
+            // Ensure smooth vertex normals exist
+            if (child.geometry && !child.geometry.attributes.normal) {
+                child.geometry.computeVertexNormals();
+            }
+
             const nameLower = (child.name || '').toLowerCase();
             if (/wheel|tire|rim/.test(nameLower)) {
                 this.wheelMeshes.push(child);
             }
 
             if (child.material) {
-                const orig = child.material;
-                if (isMobile) {
-                    child.material = new THREE.MeshStandardMaterial({
-                        map: orig.map || null,
-                        color: orig.color ? orig.color.clone() : new THREE.Color(0x888888),
-                        metalness: orig.metalness !== undefined ? Math.min(orig.metalness, 0.7) : 0.6,
-                        roughness: orig.roughness !== undefined ? Math.max(orig.roughness, 0.28) : 0.35,
-                        emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
-                        emissiveIntensity: orig.emissiveIntensity || 0
-                    });
+                if (Array.isArray(child.material)) {
+                    child.material = child.material.map((m) => this._normalizeMaterial(m, nameLower));
                 } else {
-                    child.material = new THREE.MeshPhysicalMaterial({
-                        map: orig.map || null,
-                        normalMap: orig.normalMap || null,
-                        roughnessMap: orig.roughnessMap || null,
-                        metalnessMap: orig.metalnessMap || null,
-                        color: orig.color ? orig.color.clone() : new THREE.Color(0x888888),
-                        metalness: orig.metalness !== undefined ? orig.metalness : 0.8,
-                        roughness: orig.roughness !== undefined ? orig.roughness : 0.22,
-                        clearcoat: 0.55,
-                        clearcoatRoughness: 0.12,
-                        envMapIntensity: 1.0,
-                        emissive: orig.emissive ? orig.emissive.clone() : new THREE.Color(0x000000),
-                        emissiveIntensity: orig.emissiveIntensity || 0
-                    });
-                }
-
-                if (/tail|brake|rear_light/.test(nameLower)) {
-                    this.brakeLightMaterials.push(child.material);
+                    child.material = this._normalizeMaterial(child.material, nameLower);
                 }
             }
         });
@@ -488,6 +540,7 @@ export class Car {
         result.airTime = 0;
         result.jumpTriggered = false;
         result.driftScoreDelta = 0;
+        result.driftBoostTriggered = false;
 
         if (delta <= 0) return result;
 
@@ -509,7 +562,12 @@ export class Car {
         let forwardSpeed = this.velocity.x * this.direction.x + this.velocity.z * this.direction.z;
         let lateralSpeed = this.velocity.x * this.right.x + this.velocity.z * this.right.z;
 
-        // 2. Nitro boost logic
+        // 2. Nitro boost & Drift-Boost Release mini-turbo logic
+        if (this.driftBoostTimer > 0) {
+            this.driftBoostTimer = Math.max(0, this.driftBoostTimer - delta);
+        }
+        const hasDriftBoost = this.driftBoostTimer > 0;
+
         const wantsBoost = inp.boost && (inp.throttle > 0.05 || forwardSpeed > 8);
         if (wantsBoost && (this.isBoosting ? this.nitro > 0 : this.nitro >= 4)) {
             this.isBoosting = true;
@@ -522,25 +580,28 @@ export class Car {
             this.addNitro(this.nitroPassiveRegen * delta);
         }
 
-        const effectiveMaxSpeed = this.isBoosting ? this.boostMaxSpeed : this.maxForwardSpeed;
+        const turboActive = this.isBoosting || hasDriftBoost;
+        const effectiveMaxSpeed = turboActive
+            ? (hasDriftBoost ? this.boostMaxSpeed * 1.04 : this.boostMaxSpeed)
+            : this.maxForwardSpeed;
 
-        // 3. Smooth steering ramp (left = -1 -> +yaw, right = +1 -> -yaw)
+        // 3. Smooth snappy steering ramp (left = -1 -> +yaw, right = +1 -> -yaw)
         const targetSteer = Math.max(-1, Math.min(1, inp.steer));
-        const steerRate = Math.abs(targetSteer) > Math.abs(this.steerInput) ? 10.5 : 13.0;
+        const steerRate = Math.abs(targetSteer) > Math.abs(this.steerInput) ? 13.5 : 16.0;
         this.steerInput += (targetSteer - this.steerInput) * Math.min(1, steerRate * delta);
         if (Math.abs(this.steerInput) < 0.002 && targetSteer === 0) {
             this.steerInput = 0;
         }
 
         // 4. Longitudinal acceleration / braking / coasting
-        const accelInput = this.isBoosting ? Math.max(inp.throttle, 1.0) : inp.throttle;
+        const accelInput = turboActive ? Math.max(inp.throttle, 1.0) : inp.throttle;
         const onGround = !this.isAirborne;
 
         if (onGround) {
             if (accelInput > 0.05) {
-                const accelRate = this.isBoosting ? this.boostAcceleration : this.acceleration;
+                const accelRate = turboActive ? this.boostAcceleration : this.acceleration;
                 // Extra low-end punch for snappy Forza launch feel
-                const lowEndBoost = forwardSpeed < 16 ? 1.28 : 1.0;
+                const lowEndBoost = forwardSpeed < 18 ? 1.32 : 1.0;
                 if (forwardSpeed < effectiveMaxSpeed) {
                     forwardSpeed = Math.min(
                         effectiveMaxSpeed,
@@ -639,10 +700,11 @@ export class Car {
         this.speed = forwardSpeed;
         this.lateralSpeed = lateralSpeed;
 
-        // Compute drift angle & drift scoring
+        // Compute drift angle, drift scoring & Drift-Boost Release (>0.6s drift -> 1.0s mini-turbo + bonus nitro)
         this.driftAngle = absSpeed > 3
             ? Math.atan2(lateralSpeed, Math.max(absSpeed, 1))
             : 0;
+        const wasDrifting = this.isDrifting;
         const activeDrift = onGround && forwardSpeed > 11 && (
             (this.driftBlend > 0.25 && Math.abs(this.driftAngle) > 0.12) ||
             Math.abs(this.driftAngle) > 0.22
@@ -650,9 +712,24 @@ export class Car {
         this.isDrifting = activeDrift;
 
         if (activeDrift) {
+            this.driftDuration += delta;
             const intensity = Math.min(Math.abs(this.driftAngle) / 0.45, 1.4);
-            result.driftScoreDelta = forwardSpeed * intensity * delta * 2.2;
+            result.driftScoreDelta = forwardSpeed * intensity * delta * 2.4;
             this.addNitro(this.nitroDriftRegen * intensity * delta);
+        } else {
+            if (wasDrifting && onGround && this.driftDuration > 0.6 && forwardSpeed > 10) {
+                // Snappy 1.0s mini-turbo surge + bonus nitro on drift release!
+                this.driftBoostTimer = 1.0;
+                const bonusNitro = Math.min(28, 16 + Math.floor((this.driftDuration - 0.6) * 8));
+                this.addNitro(bonusNitro);
+                const surge = 11;
+                forwardSpeed = Math.min(this.boostMaxSpeed * 1.04, forwardSpeed + surge);
+                this.velocity.x = this.direction.x * forwardSpeed + this.right.x * lateralSpeed * 0.5;
+                this.velocity.z = this.direction.z * forwardSpeed + this.right.z * lateralSpeed * 0.5;
+                this.speed = forwardSpeed;
+                result.driftBoostTriggered = true;
+            }
+            this.driftDuration = 0;
         }
 
         // 6. Integrate XZ position & smooth circular arena wall slide
@@ -699,12 +776,19 @@ export class Car {
         if (bump && !this.wasOnBump && this.verticalPosition <= 0.12) {
             const speedRatio = Math.min(Math.abs(this.speed) / this.maxForwardSpeed, 1.35);
             const padStrength = Math.max(bump.height || 0.85, 0.75);
-            this.verticalVelocity = padStrength * this.bumpForce * (0.65 + speedRatio * 0.72);
-            this.airPitchVelocity = Math.min(2.6, padStrength * 1.55) * (this.speed >= 0 ? 1 : -1);
+            const rawVert = padStrength * this.bumpForce * (0.65 + speedRatio * 0.72);
+            this.verticalVelocity = bump.isMegaRamp ? Math.min(42, Math.max(26, rawVert)) : rawVert;
+            this.airPitchVelocity = Math.min(2.8, padStrength * 1.55) * (this.speed >= 0 ? 1 : -1);
             this.isAirborne = true;
             result.jumpTriggered = true;
 
-            if (bump.isBoostPad) {
+            if (bump.isMegaRamp) {
+                this.addNitro(24);
+                const megaSurge = 16;
+                this.velocity.x += this.direction.x * megaSurge;
+                this.velocity.z += this.direction.z * megaSurge;
+                this.speed += megaSurge;
+            } else if (bump.isBoostPad) {
                 this.addNitro(18);
                 // Give a punchy forward surge on boost pads
                 const surge = 12;
@@ -864,9 +948,10 @@ export class Car {
             }
         }
 
-        // Afterburner exhaust flames
+        // Afterburner exhaust flames (active during Nitro OR Drift-Boost mini-turbo)
+        const turboFlame = this.isBoosting || this.driftBoostTimer > 0;
         if (this.afterburnerGroup) {
-            if (this.isBoosting) {
+            if (turboFlame) {
                 this.afterburnerGroup.visible = true;
                 this._exhaustFlickerTime += delta * 48;
                 const flicker = 0.85 + Math.sin(this._exhaustFlickerTime) * 0.18 + Math.cos(this._exhaustFlickerTime * 1.7) * 0.1;
@@ -890,7 +975,7 @@ export class Car {
         t.rpm = this.rpm;
         t.gear = this.gear;
         t.nitro = this.nitro;
-        t.isBoosting = this.isBoosting;
+        t.isBoosting = this.isBoosting || this.driftBoostTimer > 0;
         t.isDrifting = this.isDrifting;
         t.driftAngle = this.driftAngle;
         t.isAirborne = this.isAirborne;
